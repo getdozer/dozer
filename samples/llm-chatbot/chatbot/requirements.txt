@@ -1,0 +1,12 @@
+# Tested with Python 3.12 on 2026-11-30. Install with:
+#   python -m venv .venv && .venv/bin/pip install -r requirements.txt
+langchain==1.5.2
+langchain-community==0.4.2
+langchain-core==1.8.5
+faiss-cpu==1.16.0
+requests==2.34.2
+
+# Optional, only needed if you switch LLM_PROVIDER away from the local
+# zero-cost default (see app.py get_llm):
+# langchain-openai   # for LLM_PROVIDER=openai (needs OPENAI_API_KEY)
+# langchain-ollama   # for LLM_PROVIDER=ollama (needs a local Ollama server)
