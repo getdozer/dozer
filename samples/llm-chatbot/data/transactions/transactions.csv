@@ -1,0 +1,17 @@
+transaction_id,customer_id,merchant,category,amount,transaction_date
+T001,C001,Singapore Airlines,travel,850.00,2026-11-02
+T002,C001,Marriott Hotels,travel,420.50,2026-11-05
+T003,C001,Hawker Centre,food_dining,28.75,2026-11-08
+T004,C001,Changi Airport Duty Free,shopping,199.99,2026-11-10
+T005,C002,Tesco,groceries,132.40,2026-11-01
+T006,C002,Shell,fuel,65.20,2026-11-03
+T007,C002,Amazon,shopping,89.99,2026-11-06
+T008,C002,Sainsburys,groceries,74.10,2026-11-09
+T009,C003,Air France,travel,610.00,2026-11-02
+T010,C003,Le Comptoir,food_dining,95.00,2026-11-04
+T011,C003,SNCF,travel,145.00,2026-11-07
+T012,C004,Korean Air,travel,1200.00,2026-11-01
+T013,C004,Shilla Hotel,travel,780.00,2026-11-03
+T014,C004,Michelin Restaurant,food_dining,320.00,2026-11-06
+T015,C005,Coop,groceries,45.30,2026-11-02
+T016,C005,Spotify,entertainment,11.99,2026-11-05

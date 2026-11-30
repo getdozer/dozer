@@ -1,0 +1,6 @@
+customer_id,name,age,income_bracket,city,segment
+C001,Ava Chen,29,50000-75000,Singapore,frequent_traveller
+C002,Ben Okafor,45,100000-150000,London,cashback_seeker
+C003,Chloe Dubois,34,75000-100000,Paris,frequent_traveller
+C004,David Kim,52,150000+,Seoul,premium
+C005,Emma Rossi,26,25000-50000,Milan,student

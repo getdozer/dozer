@@ -1,0 +1,104 @@
+app_name: llm-chatbot
+version: 1
+
+# Dozer exposes a REST + gRPC API for every endpoint below. The chatbot
+# app in ./chatbot queries this API.
+#
+# NOTE: this sample targets Dozer v0.3.0, the last release that ships the
+# data API. The API server (`dozer-api`) was removed from later versions
+# (see getdozer/dozer#2388), so `dozer run` on current main only runs the
+# data pipeline and serves no API. Use the v0.3.0 release binary:
+#   https://github.com/getdozer/dozer/releases/download/v0.3.0/dozer-linux-amd64.tar.gz
+api:
+  rest:
+    port: 8080
+    host: "127.0.0.1"
+    cors: true
+    enable_sql: true
+  grpc:
+    port: 50051
+    host: "127.0.0.1"
+  # The internal app server must bind to 127.0.0.1 (not the 0.0.0.0
+  # default): the API server's log-reader client connects to it over gRPC,
+  # and connecting to 0.0.0.0 makes that internal connection fail with an
+  # h2 FRAME_SIZE_ERROR ("Failed to create log reader").
+  app_grpc:
+    port: 50053
+    host: "127.0.0.1"
+
+# All data lives in local CSV files, so the sample needs no external
+# database, no Docker and no credentials to run.
+connections:
+  - name: bank_data
+    config: !LocalStorage
+      details:
+        path: ./data
+      tables:
+        - name: customers
+          config: !CSV
+            path: customers
+            extension: .csv
+        - name: transactions
+          config: !CSV
+            path: transactions
+            extension: .csv
+        - name: credit_cards
+          config: !CSV
+            path: credit_cards
+            extension: .csv
+
+sources:
+  - name: customers
+    table_name: customers
+    connection: bank_data
+  - name: transactions
+    table_name: transactions
+    connection: bank_data
+  - name: credit_cards
+    table_name: credit_cards
+    connection: bank_data
+
+# Build the unified customer profile: one row per customer, enriched with
+# their transaction history. The INTO clause names the output table, which
+# the endpoint below exposes.
+sql: |
+  SELECT
+    c.customer_id AS customer_id,
+    c.name AS name,
+    c.age AS age,
+    c.income_bracket AS income_bracket,
+    c.city AS city,
+    c.segment AS segment,
+    COUNT(t.transaction_id) AS transaction_count,
+    SUM(t.amount) AS total_spent,
+    MAX(t.amount) AS largest_transaction
+  INTO customer_profile
+  FROM customers c
+  LEFT JOIN transactions t ON c.customer_id = t.customer_id
+  GROUP BY c.customer_id, c.name, c.age, c.income_bracket, c.city, c.segment;
+
+# Every source table and SQL output that the chatbot needs is exposed as
+# an API endpoint here.
+endpoints:
+  - name: customers
+    table_name: customers
+    path: /customers
+  - name: transactions
+    table_name: transactions
+    path: /transactions
+  - name: credit_cards
+    table_name: credit_cards
+    path: /credit_cards
+  - name: customer_profile
+    table_name: customer_profile
+    path: /customer_profile
+    # The SQL output's primary key is the GROUP BY key, so the endpoint
+    # must declare the same columns.
+    index:
+      primary_key:
+        - customer_id
+        - name
+        - age
+        - income_bracket
+        - city
+        - segment

@@ -1,0 +1,5 @@
+card_id,card_name,card_type,annual_fee,rewards,apr,credit_limit,min_income
+CC1,Meridian Voyager,travel,95,3x points on travel,19.99,10000,50000
+CC2,Meridian Cashback Plus,cashback,0,2 percent cashback on everything,21.99,5000,25000
+CC3,Meridian Platinum Elite,premium,450,5x points on travel and dining,17.99,25000,100000
+CC4,Meridian Student Start,student,0,1 percent cashback on everything,23.99,1500,0
