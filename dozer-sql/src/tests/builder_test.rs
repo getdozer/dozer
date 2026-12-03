@@ -599,6 +599,44 @@ fn test_membership_outer_update_enters_matching_set() {
     );
 }
 
+#[test]
+fn test_membership_generated_alias_does_not_shadow_outer_alias() {
+    let output = execute_membership_query(
+        r#"SELECT "__dozer_membership_1".CustomerID FROM users "__dozer_membership_1" WHERE "__dozer_membership_1".CustomerID IN (SELECT allowed.CustomerID FROM allowed)"#,
+        vec![(1, Operation::Insert { new: membership_record(7) }),
+             (DEFAULT_PORT_HANDLE, Operation::Insert { new: membership_record(7) })],
+    );
+    assert_eq!(
+        output,
+        vec![Operation::Insert {
+            new: Record::new(vec![Field::Int(7)])
+        }]
+    );
+}
+
+#[test]
+fn test_membership_existing_join_requires_qualified_outer_reference() {
+    let result = statement_to_pipeline(
+        "SELECT u.CustomerID FROM users u JOIN allowed a ON u.CustomerID = a.CustomerID WHERE CustomerID IN (SELECT allowed.CustomerID FROM allowed)",
+        &mut AppPipeline::new_with_default_flags(), Some("results".to_string()), vec![], create_test_runtime(),
+    );
+    assert!(
+        result.is_err(),
+        "must not bind an ambiguous key to the first table"
+    );
+    let output = execute_membership_query(
+        "SELECT u.CustomerID FROM users u JOIN allowed a ON u.CustomerID = a.CustomerID WHERE u.CustomerID IN (SELECT allowed.CustomerID FROM allowed)",
+        vec![(1, Operation::Insert { new: membership_record(7) }),
+             (DEFAULT_PORT_HANDLE, Operation::Insert { new: membership_record(7) })],
+    );
+    assert_eq!(
+        output,
+        vec![Operation::Insert {
+            new: Record::new(vec![Field::Int(7)])
+        }]
+    );
+}
+
 fn membership_record(id: i64) -> Record {
     Record::new(vec![
         Field::Int(id),

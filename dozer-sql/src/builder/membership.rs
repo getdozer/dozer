@@ -15,6 +15,7 @@ pub(super) fn lower(select: &mut Select, context: &mut QueryContext) -> Result<(
     let from = &mut select.from[0];
     let previous_memberships = context.membership_aliases.len();
     let outer_name = match &from.relation {
+        _ if !from.joins.is_empty() => None,
         TableFactor::Table { name, alias, .. } => alias
             .as_ref()
             .map(|a| a.name.clone())
@@ -105,7 +106,25 @@ fn lower_predicate(
                 },
                 None => not_null,
             });
-            let alias = format!("__dozer_membership_{}", context.get_next_processor_id());
+            let alias = loop {
+                let candidate = format!("__dozer_membership_{}", context.get_next_processor_id());
+                let used = std::iter::once(&from.relation)
+                    .chain(from.joins.iter().map(|join| &join.relation))
+                    .any(|relation| match relation {
+                        TableFactor::Table { name, alias, .. } => alias
+                            .as_ref()
+                            .map(|a| &a.name)
+                            .or_else(|| name.0.last())
+                            .is_some_and(|name| name.value.eq_ignore_ascii_case(&candidate)),
+                        TableFactor::Derived {
+                            alias: Some(alias), ..
+                        } => alias.name.value.eq_ignore_ascii_case(&candidate),
+                        _ => false,
+                    });
+                if !used {
+                    break candidate;
+                }
+            };
             let key = Ident::new("__membership_key");
             inner.projection = vec![SelectItem::ExprWithAlias {
                 expr: projected,

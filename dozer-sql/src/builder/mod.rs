@@ -535,6 +535,9 @@ fn get_from_source(
             });
             let is_top_select = false; //inside FROM clause, so not top select
             let name_or = NameOrAlias(name, alias_name);
+            let is_membership = alias
+                .as_ref()
+                .is_some_and(|a| query_ctx.membership_aliases.remove(&a.name.value));
             query_to_pipeline(
                 TableInfo {
                     name: name_or.clone(),
@@ -547,10 +550,7 @@ fn get_from_source(
                 is_top_select,
             )?;
 
-            if alias
-                .as_ref()
-                .is_some_and(|a| query_ctx.membership_aliases.contains(&a.name.value))
-            {
+            if is_membership {
                 let key = (pipeline_idx, name_or.0.clone());
                 let output = query_ctx.pipeline_map.get(&key).cloned().ok_or_else(|| {
                     InvalidQuery("Missing membership subquery output".to_string())
