@@ -21,6 +21,7 @@ use tokio::sync::mpsc::Sender;
 
 use std::collections::HashMap;
 use std::future::pending;
+use std::sync::{Arc, Mutex};
 
 use crate::builder::statement_to_pipeline;
 use crate::tests::utils::create_test_runtime;
@@ -29,11 +30,17 @@ use crate::tests::utils::create_test_runtime;
 #[derive(Debug)]
 pub struct TestSourceFactory {
     output_ports: Vec<PortHandle>,
+    named_tables: bool,
+    operations: Option<Vec<(PortHandle, Operation)>>,
 }
 
 impl TestSourceFactory {
     pub fn new(output_ports: Vec<PortHandle>) -> Self {
-        Self { output_ports }
+        Self {
+            output_ports,
+            named_tables: false,
+            operations: None,
+        }
     }
 }
 
@@ -45,14 +52,22 @@ impl SourceFactory for TestSourceFactory {
             .collect()
     }
 
-    fn get_output_schema(&self, _port: &PortHandle) -> Result<Schema, BoxedError> {
+    fn get_output_schema(&self, port: &PortHandle) -> Result<Schema, BoxedError> {
+        let source = if self.named_tables {
+            SourceDefinition::Table {
+                connection: "mem".to_string(),
+                name: if *port == 1 { "allowed" } else { "users" }.to_string(),
+            }
+        } else {
+            SourceDefinition::Dynamic
+        };
         Ok(Schema::default()
             .field(
                 FieldDefinition::new(
                     String::from("CustomerID"),
                     FieldType::Int,
-                    false,
-                    SourceDefinition::Dynamic,
+                    self.named_tables,
+                    source.clone(),
                 ),
                 false,
             )
@@ -61,7 +76,7 @@ impl SourceFactory for TestSourceFactory {
                     String::from("Country"),
                     FieldType::String,
                     false,
-                    SourceDefinition::Dynamic,
+                    source.clone(),
                 ),
                 false,
             )
@@ -70,7 +85,7 @@ impl SourceFactory for TestSourceFactory {
                     String::from("Spending"),
                     FieldType::Float,
                     false,
-                    SourceDefinition::Dynamic,
+                    source.clone(),
                 ),
                 false,
             )
@@ -79,7 +94,7 @@ impl SourceFactory for TestSourceFactory {
                     String::from("timestamp"),
                     FieldType::Timestamp,
                     false,
-                    SourceDefinition::Dynamic,
+                    source.clone(),
                 ),
                 false,
             )
@@ -96,12 +111,16 @@ impl SourceFactory for TestSourceFactory {
         _event_hub: EventHub,
         _state: Option<Vec<u8>>,
     ) -> Result<Box<dyn Source>, BoxedError> {
-        Ok(Box::new(TestSource {}))
+        Ok(Box::new(TestSource {
+            operations: self.operations.clone(),
+        }))
     }
 }
 
 #[derive(Debug)]
-pub struct TestSource {}
+pub struct TestSource {
+    operations: Option<Vec<(PortHandle, Operation)>>,
+}
 
 #[async_trait]
 impl Source for TestSource {
@@ -114,6 +133,21 @@ impl Source for TestSource {
         sender: Sender<(PortHandle, IngestionMessage)>,
         _last_checkpoint: Option<OpIdentifier>,
     ) -> Result<(), BoxedError> {
+        if let Some(operations) = self.operations.take() {
+            for (port, op) in operations {
+                sender
+                    .send((
+                        port,
+                        IngestionMessage::OperationEvent {
+                            table_index: port as usize,
+                            op,
+                            id: None,
+                        },
+                    ))
+                    .await?;
+            }
+            return Ok(());
+        }
         for _ in 0..10 {
             sender
                 .send((
@@ -143,11 +177,15 @@ impl Source for TestSource {
 #[derive(Debug)]
 pub struct TestSinkFactory {
     input_ports: Vec<PortHandle>,
+    captured: Option<Arc<Mutex<Vec<Operation>>>>,
 }
 
 impl TestSinkFactory {
     pub fn new(input_ports: Vec<PortHandle>) -> Self {
-        Self { input_ports }
+        Self {
+            input_ports,
+            captured: None,
+        }
     }
 }
 
@@ -166,7 +204,9 @@ impl SinkFactory for TestSinkFactory {
         _input_schemas: HashMap<PortHandle, Schema>,
         _event_hub: EventHub,
     ) -> Result<Box<dyn Sink>, BoxedError> {
-        Ok(Box::new(TestSink {}))
+        Ok(Box::new(TestSink {
+            captured: self.captured.clone(),
+        }))
     }
 
     fn prepare(&self, _input_schemas: HashMap<PortHandle, Schema>) -> Result<(), BoxedError> {
@@ -179,10 +219,16 @@ impl SinkFactory for TestSinkFactory {
 }
 
 #[derive(Debug)]
-pub struct TestSink {}
+pub struct TestSink {
+    captured: Option<Arc<Mutex<Vec<Operation>>>>,
+}
 
 impl Sink for TestSink {
     fn process(&mut self, op: TableOperation) -> Result<(), BoxedError> {
+        if let Some(captured) = &self.captured {
+            captured.lock().unwrap().push(op.op);
+            return Ok(());
+        }
         println!("Sink: {:?}", op);
         Ok(())
     }
@@ -279,4 +325,240 @@ fn test_pipeline_builder() {
 
     let elapsed = now.elapsed();
     debug!("Elapsed: {:.2?}", elapsed);
+}
+
+#[test]
+fn test_in_subquery_builds_executable_dag() {
+    let runtime = create_test_runtime();
+    let mut pipeline = AppPipeline::new_with_default_flags();
+    let context = statement_to_pipeline(
+        "SELECT users.CustomerID FROM users WHERE users.CustomerID IN (SELECT allowed.CustomerID FROM allowed)",
+        &mut pipeline,
+        Some("results".to_string()),
+        vec![],
+        runtime.clone(),
+    ).unwrap();
+    let output = context.output_tables_map.get("results").unwrap();
+    let mut sources = AppSourceManager::new();
+    let mut source = TestSourceFactory::new(vec![DEFAULT_PORT_HANDLE, 1]);
+    source.named_tables = true;
+    sources
+        .add(
+            Box::new(source),
+            AppSourceMappings::new(
+                "mem".to_string(),
+                vec![
+                    ("users".to_string(), DEFAULT_PORT_HANDLE),
+                    ("allowed".to_string(), 1),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        )
+        .unwrap();
+    pipeline.add_sink(
+        Box::new(TestSinkFactory::new(vec![DEFAULT_PORT_HANDLE])),
+        "sink".to_string(),
+    );
+    pipeline.connect_nodes(
+        output.node.clone(),
+        output.port,
+        "sink".to_string(),
+        DEFAULT_PORT_HANDLE,
+    );
+    let mut app = App::new(sources);
+    app.add_pipeline(pipeline);
+    let dag = app.into_dag().unwrap();
+    let result = runtime.block_on(DagExecutor::new(dag, Default::default()));
+    assert!(
+        result.is_ok(),
+        "IN subquery DAG must prepare successfully: {:?}",
+        result.err()
+    );
+}
+
+fn execute_membership_events(operations: Vec<(PortHandle, Operation)>) -> Vec<Operation> {
+    let runtime = create_test_runtime();
+    let mut pipeline = AppPipeline::new_with_default_flags();
+    let context = statement_to_pipeline(
+        "SELECT users.CustomerID FROM users WHERE users.CustomerID IN (SELECT allowed.CustomerID FROM allowed)",
+        &mut pipeline, Some("results".to_string()), vec![], runtime.clone(),
+    ).unwrap();
+    let output = context.output_tables_map.get("results").unwrap();
+    let mut sources = AppSourceManager::new();
+    let mut source = TestSourceFactory::new(vec![DEFAULT_PORT_HANDLE, 1]);
+    source.named_tables = true;
+    source.operations = Some(operations);
+    sources
+        .add(
+            Box::new(source),
+            AppSourceMappings::new(
+                "mem".to_string(),
+                vec![
+                    ("users".to_string(), DEFAULT_PORT_HANDLE),
+                    ("allowed".to_string(), 1),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        )
+        .unwrap();
+    let captured = Arc::new(Mutex::new(vec![]));
+    let mut sink = TestSinkFactory::new(vec![DEFAULT_PORT_HANDLE]);
+    sink.captured = Some(captured.clone());
+    pipeline.add_sink(Box::new(sink), "sink".to_string());
+    pipeline.connect_nodes(
+        output.node.clone(),
+        output.port,
+        "sink".to_string(),
+        DEFAULT_PORT_HANDLE,
+    );
+    let mut app = App::new(sources);
+    app.add_pipeline(pipeline);
+    let dag = app.into_dag().unwrap();
+    let runtime_clone = runtime.clone();
+    let handle = runtime.block_on(async move {
+        DagExecutor::new(dag, Default::default())
+            .await
+            .unwrap()
+            .start(pending::<()>(), Default::default(), runtime_clone)
+            .await
+            .unwrap()
+    });
+    handle.join().unwrap();
+    let result = captured.lock().unwrap().clone();
+    result
+}
+
+fn membership_record(id: i64) -> Record {
+    Record::new(vec![
+        Field::Int(id),
+        Field::String("test".to_string()),
+        Field::Float(OrderedFloat(1.0)),
+        Field::Timestamp(DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z").unwrap()),
+    ])
+}
+
+#[test]
+fn test_membership_duplicate_inserts_emit_once() {
+    let member = membership_record(7);
+    let output = execute_membership_events(vec![
+        (
+            1,
+            Operation::Insert {
+                new: member.clone(),
+            },
+        ),
+        (
+            1,
+            Operation::Insert {
+                new: member.clone(),
+            },
+        ),
+        (DEFAULT_PORT_HANDLE, Operation::Insert { new: member }),
+    ]);
+    assert_eq!(
+        output,
+        vec![Operation::Insert {
+            new: Record::new(vec![Field::Int(7)])
+        }]
+    );
+}
+
+#[test]
+fn test_membership_duplicate_removal_retracts_only_last_match() {
+    let member = membership_record(7);
+    let output = execute_membership_events(vec![
+        (
+            1,
+            Operation::Insert {
+                new: member.clone(),
+            },
+        ),
+        (
+            1,
+            Operation::Insert {
+                new: member.clone(),
+            },
+        ),
+        (
+            DEFAULT_PORT_HANDLE,
+            Operation::Insert {
+                new: member.clone(),
+            },
+        ),
+        (
+            1,
+            Operation::Delete {
+                old: member.clone(),
+            },
+        ),
+        (1, Operation::Delete { old: member }),
+    ]);
+    assert_eq!(
+        output,
+        vec![
+            Operation::Insert {
+                new: Record::new(vec![Field::Int(7)])
+            },
+            Operation::Delete {
+                old: Record::new(vec![Field::Int(7)])
+            },
+        ]
+    );
+}
+
+#[test]
+fn test_membership_nulls_do_not_match_and_valid_members_survive() {
+    let mut null = membership_record(0);
+    null.values[0] = Field::Null;
+    let member = membership_record(7);
+    let output = execute_membership_events(vec![
+        (1, Operation::Insert { new: null.clone() }),
+        (
+            1,
+            Operation::Insert {
+                new: member.clone(),
+            },
+        ),
+        (DEFAULT_PORT_HANDLE, Operation::Insert { new: null }),
+        (DEFAULT_PORT_HANDLE, Operation::Insert { new: member }),
+    ]);
+    assert_eq!(
+        output,
+        vec![Operation::Insert {
+            new: Record::new(vec![Field::Int(7)])
+        }]
+    );
+}
+
+#[test]
+fn test_membership_preserves_duplicate_outer_rows() {
+    let member = membership_record(7);
+    let output = execute_membership_events(vec![
+        (
+            1,
+            Operation::Insert {
+                new: member.clone(),
+            },
+        ),
+        (
+            DEFAULT_PORT_HANDLE,
+            Operation::Insert {
+                new: member.clone(),
+            },
+        ),
+        (DEFAULT_PORT_HANDLE, Operation::Insert { new: member }),
+    ]);
+    assert_eq!(
+        output,
+        vec![
+            Operation::Insert {
+                new: Record::new(vec![Field::Int(7)])
+            },
+            Operation::Insert {
+                new: Record::new(vec![Field::Int(7)])
+            },
+        ]
+    );
 }

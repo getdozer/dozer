@@ -46,6 +46,7 @@ pub struct QueryContext {
 
     // Internal tables map, used to store the tables that are created by the queries
     processors_list: HashSet<String>,
+    membership_aliases: HashSet<String>,
 
     // Processors counter
     processor_counter: usize,
@@ -69,6 +70,7 @@ impl QueryContext {
             output_tables_map: Default::default(),
             used_sources: Default::default(),
             processors_list: Default::default(),
+            membership_aliases: Default::default(),
             processor_counter: Default::default(),
             udfs,
             runtime,
@@ -236,12 +238,13 @@ fn query_to_pipeline(
 
 fn select_to_pipeline(
     table_info: TableInfo,
-    select: Select,
+    mut select: Select,
     pipeline: &mut AppPipeline,
     query_ctx: &mut QueryContext,
     pipeline_idx: usize,
     is_top_select: bool,
 ) -> Result<String, PipelineError> {
+    membership::lower(&mut select, query_ctx)?;
     // FROM clause
     let Some(from) = select.from.into_iter().next() else {
         return Err(PipelineError::UnsupportedSqlError(
@@ -544,6 +547,29 @@ fn get_from_source(
                 is_top_select,
             )?;
 
+            if alias
+                .as_ref()
+                .is_some_and(|a| query_ctx.membership_aliases.contains(&a.name.value))
+            {
+                let key = (pipeline_idx, name_or.0.clone());
+                let output = query_ctx.pipeline_map.get(&key).cloned().ok_or_else(|| {
+                    InvalidQuery("Missing membership subquery output".to_string())
+                })?;
+                let id = format!("membership--{}", query_ctx.get_next_processor_id());
+                pipeline.add_processor(
+                    Box::new(SetProcessorFactory::distinct_membership(id.clone())),
+                    id.clone(),
+                );
+                pipeline.connect_nodes(output.node, output.port, id.clone(), DEFAULT_PORT_HANDLE);
+                query_ctx.pipeline_map.insert(
+                    key,
+                    OutputNodeInfo {
+                        node: id,
+                        port: DEFAULT_PORT_HANDLE,
+                    },
+                );
+            }
+
             Ok(name_or)
         }
         _ => Err(PipelineError::UnsupportedSqlError(
@@ -561,6 +587,7 @@ struct ConnectionInfo {
 mod common;
 mod from;
 mod join;
+mod membership;
 mod table_operator;
 
 pub use common::string_from_sql_object_name;
