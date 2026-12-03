@@ -13,6 +13,7 @@ pub(super) fn lower(select: &mut Select, context: &mut QueryContext) -> Result<(
         return Ok(());
     }
     let from = &mut select.from[0];
+    let previous_memberships = context.membership_aliases.len();
     let outer_name = match &from.relation {
         TableFactor::Table { name, alias, .. } => alias
             .as_ref()
@@ -21,6 +22,14 @@ pub(super) fn lower(select: &mut Select, context: &mut QueryContext) -> Result<(
         _ => None,
     };
     select.selection = lower_predicate(predicate, from, outer_name, context)?;
+    if context.membership_aliases.len() != previous_memberships
+        && select
+            .projection
+            .iter()
+            .any(|item| matches!(item, SelectItem::Wildcard(_)))
+    {
+        return Err(InvalidQuery("Unqualified wildcard projection with membership is not supported yet; select explicit outer columns".to_string()));
+    }
     Ok(())
 }
 

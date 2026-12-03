@@ -631,6 +631,18 @@ fn test_membership_rejects_unimplemented_query_shapes() {
 }
 
 #[test]
+fn test_membership_rejects_wildcard_without_affecting_regular_wildcard() {
+    for (sql, accepted) in [
+        ("SELECT * FROM users WHERE users.CustomerID IN (SELECT allowed.CustomerID FROM allowed)", false),
+        ("SELECT * FROM users WHERE users.CustomerID > 0", true),
+    ] {
+        let result = statement_to_pipeline(sql, &mut AppPipeline::new_with_default_flags(),
+            Some("results".to_string()), vec![], create_test_runtime());
+        assert_eq!(result.is_ok(), accepted, "query shape: {sql}");
+    }
+}
+
+#[test]
 fn test_membership_duplicate_inserts_emit_once() {
     let member = membership_record(7);
     let output = execute_membership_events(vec![
