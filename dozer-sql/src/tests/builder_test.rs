@@ -378,12 +378,23 @@ fn test_in_subquery_builds_executable_dag() {
 }
 
 fn execute_membership_events(operations: Vec<(PortHandle, Operation)>) -> Vec<Operation> {
+    execute_membership_query(
+        "SELECT users.CustomerID FROM users WHERE users.CustomerID IN (SELECT allowed.CustomerID FROM allowed)",
+        operations,
+    )
+}
+
+fn execute_membership_query(sql: &str, operations: Vec<(PortHandle, Operation)>) -> Vec<Operation> {
     let runtime = create_test_runtime();
     let mut pipeline = AppPipeline::new_with_default_flags();
     let context = statement_to_pipeline(
-        "SELECT users.CustomerID FROM users WHERE users.CustomerID IN (SELECT allowed.CustomerID FROM allowed)",
-        &mut pipeline, Some("results".to_string()), vec![], runtime.clone(),
-    ).unwrap();
+        sql,
+        &mut pipeline,
+        Some("results".to_string()),
+        vec![],
+        runtime.clone(),
+    )
+    .unwrap();
     let output = context.output_tables_map.get("results").unwrap();
     let mut sources = AppSourceManager::new();
     let mut source = TestSourceFactory::new(vec![DEFAULT_PORT_HANDLE, 1]);
@@ -428,6 +439,78 @@ fn execute_membership_events(operations: Vec<(PortHandle, Operation)>) -> Vec<Op
     handle.join().unwrap();
     let result = captured.lock().unwrap().clone();
     result
+}
+
+#[test]
+fn test_membership_alias_and_remaining_predicate() {
+    let output = execute_membership_query(
+        "SELECT u.CustomerID FROM users u WHERE u.CustomerID > 7 AND u.CustomerID IN (SELECT a.CustomerID FROM allowed a)",
+        vec![
+            (1, Operation::Insert { new: membership_record(7) }),
+            (1, Operation::Insert { new: membership_record(8) }),
+            (DEFAULT_PORT_HANDLE, Operation::Insert { new: membership_record(7) }),
+            (DEFAULT_PORT_HANDLE, Operation::Insert { new: membership_record(8) }),
+        ],
+    );
+    assert_eq!(
+        output,
+        vec![Operation::Insert {
+            new: Record::new(vec![Field::Int(8)])
+        }]
+    );
+}
+
+#[test]
+fn test_membership_inner_update_switches_final_result() {
+    let output = execute_membership_events(vec![
+        (
+            1,
+            Operation::Insert {
+                new: membership_record(7),
+            },
+        ),
+        (
+            DEFAULT_PORT_HANDLE,
+            Operation::Insert {
+                new: membership_record(7),
+            },
+        ),
+        (
+            DEFAULT_PORT_HANDLE,
+            Operation::Insert {
+                new: membership_record(8),
+            },
+        ),
+        (
+            1,
+            Operation::Update {
+                old: membership_record(7),
+                new: membership_record(8),
+            },
+        ),
+    ]);
+    let mut rows = vec![];
+    for operation in output {
+        match operation {
+            Operation::Insert { new } => rows.push(new.values),
+            Operation::Delete { old } => {
+                let index = rows
+                    .iter()
+                    .position(|row| row == &old.values)
+                    .expect("delete must retract an emitted row");
+                rows.remove(index);
+            }
+            Operation::Update { old, new } => {
+                let index = rows
+                    .iter()
+                    .position(|row| row == &old.values)
+                    .expect("update must replace an emitted row");
+                rows[index] = new.values;
+            }
+            other => panic!("unexpected output: {other:?}"),
+        }
+    }
+    assert_eq!(rows, vec![vec![Field::Int(8)]]);
 }
 
 fn membership_record(id: i64) -> Record {
