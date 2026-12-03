@@ -603,8 +603,20 @@ fn test_membership_outer_update_enters_matching_set() {
 fn test_membership_generated_alias_does_not_shadow_outer_alias() {
     let output = execute_membership_query(
         r#"SELECT "__dozer_membership_1".CustomerID FROM users "__dozer_membership_1" WHERE "__dozer_membership_1".CustomerID IN (SELECT allowed.CustomerID FROM allowed)"#,
-        vec![(1, Operation::Insert { new: membership_record(7) }),
-             (DEFAULT_PORT_HANDLE, Operation::Insert { new: membership_record(7) })],
+        vec![
+            (
+                1,
+                Operation::Insert {
+                    new: membership_record(7),
+                },
+            ),
+            (
+                DEFAULT_PORT_HANDLE,
+                Operation::Insert {
+                    new: membership_record(7),
+                },
+            ),
+        ],
     );
     assert_eq!(
         output,
