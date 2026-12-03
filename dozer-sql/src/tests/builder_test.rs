@@ -540,6 +540,54 @@ fn test_membership_inner_update_switches_final_result() {
     assert_eq!(rows, vec![vec![Field::Int(8)]]);
 }
 
+#[test]
+fn test_membership_unqualified_outer_column() {
+    let output = execute_membership_query(
+        "SELECT users.CustomerID FROM users WHERE CustomerID IN (SELECT allowed.CustomerID FROM allowed)",
+        vec![
+            (1, Operation::Insert { new: membership_record(7) }),
+            (DEFAULT_PORT_HANDLE, Operation::Insert { new: membership_record(7) }),
+        ],
+    );
+    assert_eq!(
+        output,
+        vec![Operation::Insert {
+            new: Record::new(vec![Field::Int(7)])
+        }]
+    );
+}
+
+#[test]
+fn test_membership_outer_update_enters_matching_set() {
+    let output = execute_membership_events(vec![
+        (
+            1,
+            Operation::Insert {
+                new: membership_record(8),
+            },
+        ),
+        (
+            DEFAULT_PORT_HANDLE,
+            Operation::Insert {
+                new: membership_record(7),
+            },
+        ),
+        (
+            DEFAULT_PORT_HANDLE,
+            Operation::Update {
+                old: membership_record(7),
+                new: membership_record(8),
+            },
+        ),
+    ]);
+    assert_eq!(
+        output,
+        vec![Operation::Insert {
+            new: Record::new(vec![Field::Int(8)])
+        }]
+    );
+}
+
 fn membership_record(id: i64) -> Record {
     Record::new(vec![
         Field::Int(id),
