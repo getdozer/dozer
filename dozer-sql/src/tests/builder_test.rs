@@ -32,6 +32,7 @@ pub struct TestSourceFactory {
     output_ports: Vec<PortHandle>,
     named_tables: bool,
     operations: Option<Vec<(PortHandle, Operation)>>,
+    output_barrier: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl TestSourceFactory {
@@ -40,6 +41,7 @@ impl TestSourceFactory {
             output_ports,
             named_tables: false,
             operations: None,
+            output_barrier: None,
         }
     }
 }
@@ -113,6 +115,7 @@ impl SourceFactory for TestSourceFactory {
     ) -> Result<Box<dyn Source>, BoxedError> {
         Ok(Box::new(TestSource {
             operations: self.operations.clone(),
+            output_barrier: self.output_barrier.clone(),
         }))
     }
 }
@@ -120,6 +123,7 @@ impl SourceFactory for TestSourceFactory {
 #[derive(Debug)]
 pub struct TestSource {
     operations: Option<Vec<(PortHandle, Operation)>>,
+    output_barrier: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[async_trait]
@@ -135,6 +139,7 @@ impl Source for TestSource {
     ) -> Result<(), BoxedError> {
         if let Some(operations) = self.operations.take() {
             for (port, op) in operations {
+                let wait = port == DEFAULT_PORT_HANDLE && matches!(&op, Operation::Insert { .. });
                 sender
                     .send((
                         port,
@@ -145,6 +150,12 @@ impl Source for TestSource {
                         },
                     ))
                     .await?;
+                if wait {
+                    if let Some(barrier) = self.output_barrier.take() {
+                        tokio::time::timeout(std::time::Duration::from_secs(5), barrier.notified())
+                            .await?;
+                    }
+                }
             }
             return Ok(());
         }
@@ -178,6 +189,7 @@ impl Source for TestSource {
 pub struct TestSinkFactory {
     input_ports: Vec<PortHandle>,
     captured: Option<Arc<Mutex<Vec<Operation>>>>,
+    output_barrier: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl TestSinkFactory {
@@ -185,6 +197,7 @@ impl TestSinkFactory {
         Self {
             input_ports,
             captured: None,
+            output_barrier: None,
         }
     }
 }
@@ -206,6 +219,7 @@ impl SinkFactory for TestSinkFactory {
     ) -> Result<Box<dyn Sink>, BoxedError> {
         Ok(Box::new(TestSink {
             captured: self.captured.clone(),
+            output_barrier: self.output_barrier.clone(),
         }))
     }
 
@@ -221,12 +235,16 @@ impl SinkFactory for TestSinkFactory {
 #[derive(Debug)]
 pub struct TestSink {
     captured: Option<Arc<Mutex<Vec<Operation>>>>,
+    output_barrier: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Sink for TestSink {
     fn process(&mut self, op: TableOperation) -> Result<(), BoxedError> {
         if let Some(captured) = &self.captured {
             captured.lock().unwrap().push(op.op);
+            if let Some(barrier) = &self.output_barrier {
+                barrier.notify_one();
+            }
             return Ok(());
         }
         println!("Sink: {:?}", op);
@@ -400,6 +418,14 @@ fn execute_membership_query(sql: &str, operations: Vec<(PortHandle, Operation)>)
     let mut source = TestSourceFactory::new(vec![DEFAULT_PORT_HANDLE, 1]);
     source.named_tables = true;
     source.operations = Some(operations);
+    let barrier = source
+        .operations
+        .as_ref()
+        .unwrap()
+        .iter()
+        .any(|(_, op)| matches!(op, Operation::Delete { .. }))
+        .then(|| Arc::new(tokio::sync::Notify::new()));
+    source.output_barrier = barrier.clone();
     sources
         .add(
             Box::new(source),
@@ -417,6 +443,7 @@ fn execute_membership_query(sql: &str, operations: Vec<(PortHandle, Operation)>)
     let captured = Arc::new(Mutex::new(vec![]));
     let mut sink = TestSinkFactory::new(vec![DEFAULT_PORT_HANDLE]);
     sink.captured = Some(captured.clone());
+    sink.output_barrier = barrier;
     pipeline.add_sink(Box::new(sink), "sink".to_string());
     pipeline.connect_nodes(
         output.node.clone(),
@@ -520,6 +547,28 @@ fn membership_record(id: i64) -> Record {
         Field::Float(OrderedFloat(1.0)),
         Field::Timestamp(DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z").unwrap()),
     ])
+}
+
+#[test]
+fn test_membership_rejects_unimplemented_query_shapes() {
+    for inner in [
+        "SELECT CustomerID FROM allowed LIMIT 1",
+        "SELECT CustomerID FROM allowed OFFSET 1",
+        "SELECT CustomerID FROM allowed ORDER BY CustomerID",
+        "SELECT CustomerID, Country FROM allowed",
+        "SELECT CustomerID FROM allowed GROUP BY CustomerID",
+        "SELECT CustomerID + 1 FROM allowed",
+    ] {
+        let mut pipeline = AppPipeline::new_with_default_flags();
+        let result = statement_to_pipeline(
+            &format!("SELECT users.CustomerID FROM users WHERE users.CustomerID IN ({inner})"),
+            &mut pipeline,
+            Some("results".to_string()),
+            vec![],
+            create_test_runtime(),
+        );
+        assert!(result.is_err(), "must reject unsupported shape: {inner}");
+    }
 }
 
 #[test]

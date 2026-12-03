@@ -53,6 +53,17 @@ fn lower_predicate(
             mut subquery,
             negated: false,
         } => {
+            if subquery.with.is_some()
+                || !subquery.order_by.is_empty()
+                || subquery.limit.is_some()
+                || subquery.offset.is_some()
+                || subquery.fetch.is_some()
+                || !subquery.locks.is_empty()
+            {
+                return Err(InvalidQuery(
+                    "Ordered, limited or WITH membership queries are not supported yet".to_string(),
+                ));
+            }
             let SetExpr::Select(inner) = subquery.body.as_mut() else {
                 return Err(InvalidQuery(
                     "Membership requires a single-column SELECT".to_string(),
