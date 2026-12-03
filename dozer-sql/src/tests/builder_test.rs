@@ -403,6 +403,12 @@ fn execute_membership_events(operations: Vec<(PortHandle, Operation)>) -> Vec<Op
 }
 
 fn execute_membership_query(sql: &str, operations: Vec<(PortHandle, Operation)>) -> Vec<Operation> {
+    if std::env::var_os("DOZER_MEMBERSHIP_DEMO").is_some() {
+        eprintln!("QUERY: {sql}");
+        for (port, operation) in &operations {
+            eprintln!("INPUT port={port}: {operation:?}");
+        }
+    }
     let runtime = create_test_runtime();
     let mut pipeline = AppPipeline::new_with_default_flags();
     let context = statement_to_pipeline(
@@ -465,6 +471,11 @@ fn execute_membership_query(sql: &str, operations: Vec<(PortHandle, Operation)>)
     });
     handle.join().unwrap();
     let result = captured.lock().unwrap().clone();
+    if std::env::var_os("DOZER_MEMBERSHIP_DEMO").is_some() {
+        for operation in &result {
+            eprintln!("OUTPUT: {operation:?}");
+        }
+    }
     result
 }
 
