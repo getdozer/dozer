@@ -14,6 +14,7 @@ mod is_null;
 mod json_functions;
 mod logical;
 mod mathematical;
+mod wasm;
 pub mod operator;
 pub mod scalar;
 
