@@ -60,6 +60,10 @@ Dozer DAG executor. Ten inserted rows must each produce `Int(14)`:
 cargo test -p dozer-sql --no-default-features --locked assemblyscript_wasm_runs_in_streaming_pipeline -- --nocapture
 ```
 
+`assemblyscript_wasm_projects_update_and_delete_values` also runs an INSERT,
+an UPDATE and a DELETE through the real executor. It checks the projected
+values `14`, `14 -> 16`, and `16`, respectively.
+
 Runtime and expression checks:
 
 ```sh

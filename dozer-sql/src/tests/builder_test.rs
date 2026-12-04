@@ -29,11 +29,15 @@ use crate::tests::utils::create_test_runtime;
 #[derive(Debug)]
 pub struct TestSourceFactory {
     output_ports: Vec<PortHandle>,
+    operations: Option<Vec<Operation>>,
 }
 
 impl TestSourceFactory {
     pub fn new(output_ports: Vec<PortHandle>) -> Self {
-        Self { output_ports }
+        Self {
+            output_ports,
+            operations: None,
+        }
     }
 }
 
@@ -96,12 +100,16 @@ impl SourceFactory for TestSourceFactory {
         _event_hub: EventHub,
         _state: Option<Vec<u8>>,
     ) -> Result<Box<dyn Source>, BoxedError> {
-        Ok(Box::new(TestSource {}))
+        Ok(Box::new(TestSource {
+            operations: self.operations.clone(),
+        }))
     }
 }
 
 #[derive(Debug)]
-pub struct TestSource {}
+pub struct TestSource {
+    operations: Option<Vec<Operation>>,
+}
 
 #[async_trait]
 impl Source for TestSource {
@@ -114,6 +122,21 @@ impl Source for TestSource {
         sender: Sender<(PortHandle, IngestionMessage)>,
         _last_checkpoint: Option<OpIdentifier>,
     ) -> Result<(), BoxedError> {
+        if let Some(operations) = self.operations.take() {
+            for op in operations {
+                sender
+                    .send((
+                        DEFAULT_PORT_HANDLE,
+                        IngestionMessage::OperationEvent {
+                            table_index: 0,
+                            op,
+                            id: None,
+                        },
+                    ))
+                    .await?;
+            }
+            return Ok(());
+        }
         for _ in 0..10 {
             sender
                 .send((
@@ -294,6 +317,48 @@ fn test_pipeline_builder() {
 
 #[test]
 fn assemblyscript_wasm_runs_in_streaming_pipeline() {
+    let operations = run_wasm_pipeline(None);
+    assert_eq!(operations.len(), 10);
+    for operation in operations.iter() {
+        assert!(
+            matches!(operation, Operation::Insert { new } if new.values == vec![Field::Int(14)])
+        );
+    }
+}
+
+#[test]
+fn assemblyscript_wasm_projects_update_and_delete_values() {
+    let row = |id| {
+        Record::new(vec![
+            Field::Int(id),
+            Field::String("Italy".into()),
+            Field::Float(OrderedFloat(5.5)),
+            Field::Timestamp(DateTime::parse_from_rfc3339("2020-01-01T00:13:00Z").unwrap()),
+        ])
+    };
+    let operations = run_wasm_pipeline(Some(vec![
+        Operation::Insert { new: row(0) },
+        Operation::Update {
+            old: row(0),
+            new: row(1),
+        },
+        Operation::Delete { old: row(1) },
+    ]));
+    let projected = |n| Record::new(vec![Field::Int(n)]);
+    assert_eq!(
+        operations,
+        vec![
+            Operation::Insert { new: projected(14) },
+            Operation::Update {
+                old: projected(14),
+                new: projected(16)
+            },
+            Operation::Delete { old: projected(16) },
+        ]
+    );
+}
+
+fn run_wasm_pipeline(operations: Option<Vec<Operation>>) -> Vec<Operation> {
     use dozer_types::models::udf_config::{UdfConfig, UdfType, WasmConfig};
     use std::sync::{Arc, Mutex};
     let captured = Arc::new(Mutex::new(Vec::new()));
@@ -322,7 +387,10 @@ fn assemblyscript_wasm_runs_in_streaming_pipeline() {
     let mut sources = AppSourceManager::new();
     sources
         .add(
-            Box::new(TestSourceFactory::new(vec![DEFAULT_PORT_HANDLE])),
+            Box::new(TestSourceFactory {
+                output_ports: vec![DEFAULT_PORT_HANDLE],
+                operations,
+            }),
             AppSourceMappings::new(
                 "mem".into(),
                 vec![("users".into(), DEFAULT_PORT_HANDLE)]
@@ -357,11 +425,6 @@ fn assemblyscript_wasm_runs_in_streaming_pipeline() {
             .unwrap()
     });
     handle.join().unwrap();
-    let operations = captured.lock().unwrap();
-    assert_eq!(operations.len(), 10);
-    for operation in operations.iter() {
-        assert!(
-            matches!(operation, Operation::Insert { new } if new.values == vec![Field::Int(14)])
-        );
-    }
+    let output = captured.lock().unwrap().clone();
+    output
 }
