@@ -3074,6 +3074,7 @@ dependencies = [
  "ort",
  "proptest",
  "sqlparser 0.35.0",
+ "tempfile",
  "tokio",
  "wasmi",
  "wat",
