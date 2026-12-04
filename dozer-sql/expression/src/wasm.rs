@@ -129,7 +129,17 @@ impl Udf {
         args: Vec<Expression>,
         schema: &Schema,
     ) -> Result<Self, Error> {
-        let file = std::fs::File::open(&config.path).map_err(|e| Error::Wasm(e.to_string()))?;
+        let path = std::path::Path::new(&config.path);
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound && path.extension().is_none() =>
+            {
+                std::fs::File::open(path.with_extension("wasm"))
+                    .map_err(|e| Error::Wasm(e.to_string()))?
+            }
+            Err(error) => return Err(Error::Wasm(error.to_string())),
+        };
         let mut bytes = Vec::new();
         file.take(16 * 1024 * 1024 + 1)
             .read_to_end(&mut bytes)
@@ -246,6 +256,28 @@ mod tests {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(&wat::parse_str(source).unwrap()).unwrap();
         file
+    }
+
+    #[test]
+    fn extensionless_issue_path_loads_wasm_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().join("answer");
+        std::fs::write(
+            base.with_extension("wasm"),
+            wat::parse_str("(module (func (export \"answer\") (result i64) i64.const 42))")
+                .unwrap(),
+        )
+        .unwrap();
+        let config = WasmConfig {
+            path: base.to_str().unwrap().into(),
+            export: None,
+        };
+        let schema = Schema::default();
+        let mut udf = Udf::new("answer".into(), &config, vec![], &schema).unwrap();
+        assert_eq!(
+            udf.evaluate(&Record::new(vec![]), &schema).unwrap(),
+            Field::Int(42)
+        );
     }
 
     #[test]
