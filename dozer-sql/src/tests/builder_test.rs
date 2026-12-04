@@ -143,11 +143,15 @@ impl Source for TestSource {
 #[derive(Debug)]
 pub struct TestSinkFactory {
     input_ports: Vec<PortHandle>,
+    captured: Option<std::sync::Arc<std::sync::Mutex<Vec<Operation>>>>,
 }
 
 impl TestSinkFactory {
     pub fn new(input_ports: Vec<PortHandle>) -> Self {
-        Self { input_ports }
+        Self {
+            input_ports,
+            captured: None,
+        }
     }
 }
 
@@ -166,7 +170,9 @@ impl SinkFactory for TestSinkFactory {
         _input_schemas: HashMap<PortHandle, Schema>,
         _event_hub: EventHub,
     ) -> Result<Box<dyn Sink>, BoxedError> {
-        Ok(Box::new(TestSink {}))
+        Ok(Box::new(TestSink {
+            captured: self.captured.clone(),
+        }))
     }
 
     fn prepare(&self, _input_schemas: HashMap<PortHandle, Schema>) -> Result<(), BoxedError> {
@@ -179,10 +185,15 @@ impl SinkFactory for TestSinkFactory {
 }
 
 #[derive(Debug)]
-pub struct TestSink {}
+pub struct TestSink {
+    captured: Option<std::sync::Arc<std::sync::Mutex<Vec<Operation>>>>,
+}
 
 impl Sink for TestSink {
     fn process(&mut self, op: TableOperation) -> Result<(), BoxedError> {
+        if let Some(captured) = &self.captured {
+            captured.lock().unwrap().push(op.op.clone());
+        }
         println!("Sink: {:?}", op);
         Ok(())
     }
@@ -279,4 +290,78 @@ fn test_pipeline_builder() {
 
     let elapsed = now.elapsed();
     debug!("Elapsed: {:.2?}", elapsed);
+}
+
+#[test]
+fn assemblyscript_wasm_runs_in_streaming_pipeline() {
+    use dozer_types::models::udf_config::{UdfConfig, UdfType, WasmConfig};
+    use std::sync::{Arc, Mutex};
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut pipeline = AppPipeline::new_with_default_flags();
+    let runtime = create_test_runtime();
+    let config = UdfConfig {
+        name: "double".into(),
+        config: UdfType::Wasm(WasmConfig {
+            path: concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../examples/wasm-udf/build/functions.wasm"
+            )
+            .into(),
+            export: None,
+        }),
+    };
+    let context = statement_to_pipeline(
+        "SELECT double(CustomerID + 7) AS amount FROM users",
+        &mut pipeline,
+        Some("results".into()),
+        vec![config],
+        runtime.clone(),
+    )
+    .unwrap();
+    let output = context.output_tables_map.get("results").unwrap();
+    let mut sources = AppSourceManager::new();
+    sources
+        .add(
+            Box::new(TestSourceFactory::new(vec![DEFAULT_PORT_HANDLE])),
+            AppSourceMappings::new(
+                "mem".into(),
+                vec![("users".into(), DEFAULT_PORT_HANDLE)]
+                    .into_iter()
+                    .collect(),
+            ),
+        )
+        .unwrap();
+    pipeline.add_sink(
+        Box::new(TestSinkFactory {
+            input_ports: vec![DEFAULT_PORT_HANDLE],
+            captured: Some(captured.clone()),
+        }),
+        "sink".into(),
+    );
+    pipeline.connect_nodes(
+        output.node.clone(),
+        output.port,
+        "sink".into(),
+        DEFAULT_PORT_HANDLE,
+    );
+    let mut app = App::new(sources);
+    app.add_pipeline(pipeline);
+    let dag = app.into_dag().unwrap();
+    let executor_runtime = runtime.clone();
+    let handle = runtime.block_on(async move {
+        DagExecutor::new(dag, Default::default())
+            .await
+            .unwrap()
+            .start(pending::<()>(), Default::default(), executor_runtime)
+            .await
+            .unwrap()
+    });
+    handle.join().unwrap();
+    let operations = captured.lock().unwrap();
+    assert_eq!(operations.len(), 10);
+    for operation in operations.iter() {
+        assert!(
+            matches!(operation, Operation::Insert { new } if new.values == vec![Field::Int(14)])
+        );
+    }
 }
