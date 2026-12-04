@@ -105,11 +105,21 @@ pub enum Expression {
     },
     #[cfg(feature = "javascript")]
     JavaScriptUdf(crate::javascript::Udf),
+    WasmUdf(crate::wasm::Udf),
 }
 
 impl Expression {
     pub fn to_string(&self, schema: &Schema) -> String {
         match &self {
+            Expression::WasmUdf(udf) => format!(
+                "{}({})",
+                udf.name,
+                udf.args
+                    .iter()
+                    .map(|arg| arg.to_string(schema))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             Expression::Column { index } => schema.fields[*index].name.clone(),
             Expression::Literal(value) => format!("{}", value),
             Expression::UnaryOperator { operator, arg } => {
@@ -317,6 +327,7 @@ impl ExpressionType {
 impl Expression {
     pub fn evaluate(&mut self, record: &Record, schema: &Schema) -> Result<Field, Error> {
         match self {
+            Expression::WasmUdf(udf) => udf.evaluate(record, schema),
             Expression::Literal(field) => Ok(field.clone()),
             Expression::Column { index } => Ok(record.values[*index].clone()),
             Expression::BinaryOperator {
@@ -383,6 +394,7 @@ impl Expression {
 
     pub fn get_type(&self, schema: &Schema) -> Result<ExpressionType, Error> {
         match self {
+            Expression::WasmUdf(udf) => Ok(udf.get_type()),
             Expression::Literal(field) => {
                 let field_type = field.ty();
                 match field_type {

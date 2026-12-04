@@ -63,7 +63,12 @@ pub struct Config {
     pub telemetry: TelemetryConfig,
 
     /// UDF specific configuration (eg. !Onnx)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::models::udf_config::deserialize_udfs"
+    )]
+    #[schemars(with = "crate::models::udf_config::UdfConfigInput")]
     pub udfs: Vec<UdfConfig>,
 
     /// Lambda functions.
