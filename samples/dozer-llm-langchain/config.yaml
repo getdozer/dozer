@@ -1,0 +1,21 @@
+app_name: dozer-llm-chatbot
+version: 1
+connections:
+  - name: bank_db
+    config: !Postgres
+      user: user
+      password: password
+      host: localhost
+      port: 5432
+      database: bank
+sources:
+  - connection: bank_db
+    table_name: customers
+  - connection: bank_db
+    table_name: transactions
+  - connection: bank_db
+    table_name: credit_cards
+sinks:
+  - name: customers_sink
+    config: !Dummy
+      table_name: customers
