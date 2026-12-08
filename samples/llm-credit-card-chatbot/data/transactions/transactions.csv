@@ -1,0 +1,19 @@
+tx_id,customer_id,category,merchant,amount_usd,tx_date
+T001,C1001,travel,Delta Air Lines,680.00,2026-11-02
+T002,C1001,travel,Marriott Bonvoy,420.50,2026-11-08
+T003,C1001,dining,Bistro Meridian,115.00,2026-11-12
+T004,C1002,grocery,Whole Foods Market,245.40,2026-11-03
+T005,C1002,grocery,Trader Joes,188.60,2026-11-10
+T006,C1002,dining,Olive Garden,74.00,2026-11-14
+T007,C1003,dining,Osteria Mozza,260.00,2026-11-05
+T008,C1003,dining,Blue Bottle Roasters,38.50,2026-11-09
+T009,C1003,travel,United Airlines,340.00,2026-11-15
+T010,C1004,grocery,Campus Market,62.00,2026-11-04
+T011,C1004,dining,Noodle Bar,24.50,2026-11-11
+T012,C1004,transit,Metro Transit Pass,45.00,2026-11-13
+T013,C1005,grocery,Safeway,155.00,2026-11-06
+T014,C1005,transit,City Rail Monthly,120.00,2026-11-07
+T015,C1005,dining,Sweetgreen,42.00,2026-11-16
+T016,C1006,travel,Lufthansa Business,1850.00,2026-11-01
+T017,C1006,travel,Four Seasons Hotel,980.00,2026-11-14
+T018,C1006,dining,Le Bernardin,390.00,2026-11-18

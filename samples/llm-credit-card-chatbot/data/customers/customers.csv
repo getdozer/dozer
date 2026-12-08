@@ -1,0 +1,7 @@
+customer_id,full_name,segment,credit_score,annual_income_usd,preferred_reward
+C1001,Elena Rostova,frequent_traveler,775,135000,travel_miles
+C1002,Marcus Vance,cashback_family,710,78000,cashback
+C1003,Priya Nair,premium_dining,790,162000,points
+C1004,Devon Brooks,student_starter,635,28000,no_annual_fee
+C1005,Hannah Kim,everyday_commuter,725,92000,cashback
+C1006,Lucas Weber,executive_traveler,810,240000,airport_lounge

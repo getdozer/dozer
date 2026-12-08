@@ -1,0 +1,77 @@
+app_name: llm-credit-card-chatbot
+version: 1
+
+connections:
+  - name: bank_local
+    config: !LocalStorage
+      details:
+        path: data
+      tables:
+        - !Table
+          name: customers
+          config: !CSV
+            path: customers
+            extension: .csv
+        - !Table
+          name: transactions
+          config: !CSV
+            path: transactions
+            extension: .csv
+
+sources:
+  - name: customers
+    table_name: customers
+    connection: bank_local
+
+  - name: transactions
+    table_name: transactions
+    connection: bank_local
+
+sql: |
+  SELECT
+    c.customer_id,
+    c.full_name,
+    c.segment,
+    c.credit_score,
+    c.annual_income_usd,
+    c.preferred_reward,
+    COUNT(t.tx_id) AS tx_count,
+    ROUND(SUM(t.amount_usd), 2) AS total_spend_usd,
+    ROUND(SUM(CASE WHEN t.category = 'travel' THEN t.amount_usd ELSE 0 END), 2) AS travel_spend_usd,
+    ROUND(SUM(CASE WHEN t.category = 'dining' THEN t.amount_usd ELSE 0 END), 2) AS dining_spend_usd,
+    ROUND(SUM(CASE WHEN t.category = 'grocery' THEN t.amount_usd ELSE 0 END), 2) AS grocery_spend_usd
+  INTO customer_spend_summary
+  FROM customers c
+  JOIN transactions t ON c.customer_id = t.customer_id
+  GROUP BY
+    c.customer_id,
+    c.full_name,
+    c.segment,
+    c.credit_score,
+    c.annual_income_usd,
+    c.preferred_reward;
+
+  SELECT
+    customer_id,
+    full_name,
+    segment,
+    credit_score,
+    annual_income_usd,
+    preferred_reward
+  INTO customer_profiles
+  FROM customers;
+
+endpoints:
+  - name: customer_spend_summary
+    path: /customer_spend_summary
+    table_name: customer_spend_summary
+    index:
+      primary_key:
+        - customer_id
+
+  - name: customer_profiles
+    path: /customer_profiles
+    table_name: customer_profiles
+    index:
+      primary_key:
+        - customer_id

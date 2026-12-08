@@ -1,0 +1,62 @@
+[
+  {
+    "id": "horizon-miles-sapphire",
+    "name": "Horizon Miles Sapphire",
+    "annual_fee_usd": 95,
+    "min_credit_score": 720,
+    "min_income_usd": 65000,
+    "reward_type": "travel_miles",
+    "top_categories": ["travel", "dining"],
+    "earn_rates": "3x miles on flights and hotels, 2x miles on dining, 1x on all other spend",
+    "highlights": "No foreign transaction fees, primary rental car insurance, and 1.5x point redemption in the travel portal.",
+    "summary": "Mid-tier travel rewards card built for frequent flyers seeking airline and hotel point transfers with low annual fee."
+  },
+  {
+    "id": "everyday-cashback-plus",
+    "name": "Everyday Cashback Plus",
+    "annual_fee_usd": 0,
+    "min_credit_score": 680,
+    "min_income_usd": 35000,
+    "reward_type": "cashback",
+    "top_categories": ["grocery", "transit"],
+    "earn_rates": "4% cashback at supermarkets, 3% on transit and commuting, 1.5% on everything else",
+    "highlights": "Zero annual fee and automatic statement credit redemption with no rotating categories.",
+    "summary": "No-annual-fee household cashback card optimized for weekly grocery shopping, supermarket spend, and daily commuting."
+  },
+  {
+    "id": "dining-transit-gold",
+    "name": "Dining & Transit Gold",
+    "annual_fee_usd": 250,
+    "min_credit_score": 740,
+    "min_income_usd": 85000,
+    "reward_type": "points",
+    "top_categories": ["dining", "grocery"],
+    "earn_rates": "4x points at restaurants worldwide, 4x at supermarkets, 3x on flights",
+    "highlights": "Monthly dining credits and flexible airline partner transfers for high-frequency restaurant and gourmet spenders.",
+    "summary": "High-multiplier dining and restaurant points card for food enthusiasts and urban professionals."
+  },
+  {
+    "id": "zero-fee-builder",
+    "name": "Zero-Fee Builder Card",
+    "annual_fee_usd": 0,
+    "min_credit_score": 600,
+    "min_income_usd": 15000,
+    "reward_type": "no_annual_fee",
+    "top_categories": ["grocery", "transit", "dining"],
+    "earn_rates": "2% cashback on groceries and transit, 1% on all other purchases",
+    "highlights": "No annual fee, accessible credit score floor, and automatic credit limit reviews after 6 on-time statements.",
+    "summary": "Starter credit builder card with zero annual fee for students and early-career cardholders."
+  },
+  {
+    "id": "executive-lounge-reserve",
+    "name": "Executive Lounge Reserve",
+    "annual_fee_usd": 550,
+    "min_credit_score": 780,
+    "min_income_usd": 150000,
+    "reward_type": "airport_lounge",
+    "top_categories": ["travel", "dining"],
+    "earn_rates": "5x points on flights and luxury hotels, 3x on fine dining, 1x baseline",
+    "highlights": "Unlimited global airport lounge access, $300 annual travel credit, and concierge travel protection.",
+    "summary": "Flagship luxury travel card for executive travelers wanting global airport lounge access and high airline multipliers."
+  }
+]
