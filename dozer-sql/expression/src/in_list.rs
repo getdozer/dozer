@@ -78,5 +78,15 @@ mod tests {
             evaluate_in_list(&schema, &mut null_lhs, &mut list, false, &record).unwrap(),
             Field::Null
         );
+
+        let mut empty_list: Vec<Expression> = vec![];
+        assert_eq!(
+            evaluate_in_list(&schema, &mut null_lhs, &mut empty_list, false, &record).unwrap(),
+            Field::Boolean(false)
+        );
+        assert_eq!(
+            evaluate_in_list(&schema, &mut null_lhs, &mut empty_list, true, &record).unwrap(),
+            Field::Boolean(true)
+        );
     }
 }
