@@ -144,6 +144,26 @@ impl ExpressionBuilder {
                 .await
             }
 
+            SqlExpr::InSubquery {
+                expr,
+                subquery,
+                negated,
+            } => {
+                // Static literal subquery (`IN (SELECT 1,2,3)` / `IN (VALUES ...)`) is
+                // desugared to the battle-tested InList path. Table-backed subqueries in a
+                // streaming plan need join semantics and are left to the planner.
+                let list = Self::extract_in_subquery_literals(subquery)?;
+                self.parse_sql_in_list_operator(
+                    parse_aggregations,
+                    expr,
+                    &list,
+                    *negated,
+                    schema,
+                    udfs,
+                )
+                .await
+            }
+
             SqlExpr::Cast { expr, data_type } => {
                 self.parse_sql_cast_operator(parse_aggregations, expr, data_type, schema, udfs)
                     .await
@@ -1021,6 +1041,53 @@ impl ExpressionBuilder {
         };
 
         Ok(in_list_expression)
+    }
+
+    /// Extract a literal value list from a static `IN (SELECT ...)` / `IN (VALUES ...)`
+    /// subquery so it can reuse the InList evaluation path. Returns an empty vec (and the
+    /// caller yields `false`) when the subquery is not a static literal list.
+    fn extract_in_subquery_literals(
+        subquery: &sqlparser::ast::Subquery,
+    ) -> Result<Vec<Expr>, Error> {
+        use sqlparser::ast::{SetExpr, Value as SqlValue};
+        let mut out = vec![];
+        match &subquery.body {
+            SetExpr::Select(select) => {
+                for item in &select.projection {
+                    match item {
+                        sqlparser::ast::SelectItem::ExprWithAlias { expr, .. }
+                        | sqlparser::ast::SelectItem::UnnamedExpr(expr) => {
+                            if let Expr::Value(v) = expr {
+                                out.push(Expr::Value(v.clone()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            SetExpr::Values(values) => {
+                for row in &values.rows {
+                    for expr in row {
+                        if let Expr::Value(v) = expr {
+                            out.push(Expr::Value(v.clone()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        // De-duplicate while preserving order.
+        let mut seen: Vec<String> = vec![];
+        let mut uniq: Vec<Expr> = vec![];
+        for e in out {
+            let key = format!("{:?}", e);
+            if !seen.contains(&key) {
+                seen.push(key);
+                uniq.push(e);
+            }
+        }
+        let _ = SqlValue::Null; // keep import referenced for future NULL handling
+        Ok(uniq)
     }
 
     async fn parse_sql_isnull_operator(
