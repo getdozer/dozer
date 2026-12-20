@@ -531,9 +531,23 @@ impl ExpressionBuilder {
         }
 
         // config check for udfs
-        let udf_type = udfs.iter().find(|udf| udf.name == function_name);
+        let udf_type = udfs.iter().find(|udf| match udf.config {
+            UdfType::Wasm { .. } => udf.name.eq_ignore_ascii_case(&function_name),
+            _ => udf.name == function_name,
+        });
         if let Some(udf_type) = udf_type {
             return match &udf_type.config {
+                UdfType::Wasm { path } => {
+                    let mut args = Vec::with_capacity(sql_function.args.len());
+                    for argument in &sql_function.args {
+                        args.push(
+                            self.parse_sql_function_arg(parse_aggregations, argument, schema, udfs)
+                                .await?,
+                        );
+                    }
+                    crate::wasm::Udf::new(&udf_type.name, path, args, schema)
+                        .map(Expression::WasmUdf)
+                }
                 UdfType::Onnx(config) => {
                     #[cfg(feature = "onnx")]
                     {
