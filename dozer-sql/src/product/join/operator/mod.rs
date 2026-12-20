@@ -1,4 +1,4 @@
-use dozer_types::types::{Record, Schema, Timestamp};
+use dozer_types::types::{Field, Record, Schema, Timestamp};
 
 use crate::errors::JoinError;
 
@@ -15,6 +15,7 @@ pub enum JoinBranch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JoinType {
     Inner,
+    LeftSemi,
     LeftOuter,
     RightOuter,
 }
@@ -42,7 +43,7 @@ impl JoinOperator {
         (left_schema, right_schema): (&Schema, &Schema),
         enable_probabilistic_optimizations: bool,
     ) -> Result<Self, JoinError> {
-        let accurate_keys = !enable_probabilistic_optimizations;
+        let accurate_keys = join_type == JoinType::LeftSemi || !enable_probabilistic_optimizations;
         let left = JoinTable::new(left_schema, left_join_key_indexes, accurate_keys)?;
         let right = JoinTable::new(right_schema, right_join_key_indexes, accurate_keys)?;
         Ok(Self {
@@ -50,6 +51,10 @@ impl JoinOperator {
             left,
             right,
         })
+    }
+
+    pub fn is_left_semi(&self) -> bool {
+        self.join_type == JoinType::LeftSemi
     }
 
     fn inner_join(
@@ -90,23 +95,7 @@ impl JoinOperator {
         // We need to query from the table where this record is from:
         // - For JoinAction::Insert, did this join key exist before this insert? If not, we need to remove the default record.
         // - For JoinAction::Delete, does this join key exist after this delete? If not, we need to insert the default record.
-        let need_to_act_on_default_record = match action {
-            JoinAction::Insert => {
-                // Because this record is already inserted, the join key didn't exist before this insert iif the matching count is now 1.
-                table_of_record
-                    .get_matching_records(join_key, false)
-                    .take(2)
-                    .count()
-                    == 1
-            }
-            JoinAction::Delete => {
-                table_of_record
-                    .get_matching_records(join_key, false)
-                    .take(1)
-                    .count()
-                    == 0
-            }
-        };
+        let need_to_act_on_default_record = membership_changed(table_of_record, join_key, action);
 
         let mut output_records = vec![];
         for matching_record in table_to_match.get_matching_records(join_key, false) {
@@ -141,7 +130,33 @@ impl JoinOperator {
         record: &Record,
         record_branch: JoinBranch,
     ) -> Vec<(JoinAction, Record)> {
+        if self.is_left_semi()
+            && matches!(join_key, JoinKey::Accurate(fields) if fields.contains(&Field::Null))
+        {
+            return vec![];
+        }
         match (&self.join_type, record_branch) {
+            (JoinType::LeftSemi, JoinBranch::Left) => {
+                if self
+                    .right
+                    .get_matching_records(join_key, false)
+                    .next()
+                    .is_some()
+                {
+                    vec![(action, record.clone())]
+                } else {
+                    vec![]
+                }
+            }
+            (JoinType::LeftSemi, JoinBranch::Right) => {
+                if !membership_changed(&self.right, join_key, action) {
+                    return vec![];
+                }
+                self.left
+                    .get_matching_records(join_key, false)
+                    .map(|row| (action, row.clone()))
+                    .collect()
+            }
             (JoinType::Inner, _) => self.inner_join(action, join_key, record, record_branch, false),
             (JoinType::LeftOuter, JoinBranch::Left) => {
                 self.inner_join(action, join_key, record, JoinBranch::Left, true)
@@ -189,6 +204,15 @@ impl JoinOperator {
     pub fn evict_index(&mut self, now: &Timestamp) {
         self.left.evict_index(now);
         self.right.evict_index(now);
+    }
+}
+
+// Called after the table mutation. Only the first insert or last delete changes membership.
+fn membership_changed(table: &JoinTable, key: &JoinKey, action: JoinAction) -> bool {
+    let mut matches = table.get_matching_records(key, false);
+    match action {
+        JoinAction::Insert => matches.take(2).count() == 1,
+        JoinAction::Delete => matches.next().is_none(),
     }
 }
 

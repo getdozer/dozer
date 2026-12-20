@@ -6,7 +6,9 @@ use dozer_core::app::AppPipeline;
 use dozer_core::node::PortHandle;
 use dozer_core::DEFAULT_PORT_HANDLE;
 use dozer_sql_expression::builder::{ExpressionBuilder, NameOrAlias};
-use dozer_sql_expression::sqlparser::ast::{SetOperator, SetQuantifier, TableFactor};
+use dozer_sql_expression::sqlparser::ast::{
+    BinaryOperator, Expr, SetOperator, SetQuantifier, TableFactor,
+};
 use dozer_types::models::udf_config::UdfConfig;
 
 use dozer_sql_expression::sqlparser::{
@@ -256,9 +258,6 @@ fn select_to_pipeline(
 
     let gen_agg_name = format!("agg--{}", query_ctx.get_next_processor_id());
 
-    let gen_selection_name = format!("select--{}", query_ctx.get_next_processor_id());
-    let (gen_product_name, product_output_port) = output_node;
-
     for (source_name, processor_name, processor_port) in input_nodes {
         if let Some(table_info) = query_ctx
             .pipeline_map
@@ -293,37 +292,13 @@ fn select_to_pipeline(
     pipeline.add_processor(Box::new(aggregation), gen_agg_name.clone());
 
     // Where clause
-    if let Some(selection) = select.selection {
-        let selection = SelectionProcessorFactory::new(
-            gen_selection_name.clone(),
-            selection,
-            query_ctx.udfs.clone(),
-            query_ctx.runtime.clone(),
-        );
-
-        pipeline.add_processor(Box::new(selection), gen_selection_name.clone());
-
-        pipeline.connect_nodes(
-            gen_product_name,
-            product_output_port,
-            gen_selection_name.clone(),
-            DEFAULT_PORT_HANDLE,
-        );
-
-        pipeline.connect_nodes(
-            gen_selection_name,
-            DEFAULT_PORT_HANDLE,
-            gen_agg_name.clone(),
-            DEFAULT_PORT_HANDLE,
-        );
-    } else {
-        pipeline.connect_nodes(
-            gen_product_name,
-            product_output_port,
-            gen_agg_name.clone(),
-            DEFAULT_PORT_HANDLE,
-        );
-    }
+    let (node, port) = match select.selection {
+        Some(selection) => {
+            insert_selection(selection, output_node, pipeline, query_ctx, pipeline_idx)?
+        }
+        None => output_node,
+    };
+    pipeline.connect_nodes(node, port, gen_agg_name.clone(), DEFAULT_PORT_HANDLE);
 
     query_ctx.pipeline_map.insert(
         (pipeline_idx, table_info.name.0.to_string()),
@@ -358,6 +333,80 @@ fn select_to_pipeline(
     }
 
     Ok(gen_agg_name)
+}
+
+fn insert_selection(
+    predicate: Expr,
+    input: (String, PortHandle),
+    pipeline: &mut AppPipeline,
+    ctx: &mut QueryContext,
+    idx: usize,
+) -> Result<(String, PortHandle), PipelineError> {
+    use crate::product::join::factory::{JoinProcessorFactory, LEFT_JOIN_PORT, RIGHT_JOIN_PORT};
+
+    let name = match predicate {
+        Expr::Nested(inner) => return insert_selection(*inner, input, pipeline, ctx, idx),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } if has_in_subquery(&left) || has_in_subquery(&right) => {
+            let input = insert_selection(*left, input, pipeline, ctx, idx)?;
+            return insert_selection(*right, input, pipeline, ctx, idx);
+        }
+        Expr::InSubquery {
+            expr,
+            subquery,
+            negated: false,
+        } => {
+            let source = get_from_source(
+                TableFactor::Derived {
+                    lateral: false,
+                    subquery,
+                    alias: None,
+                },
+                pipeline,
+                ctx,
+                idx,
+            )?;
+            let inner = ctx
+                .pipeline_map
+                .remove(&(idx, source.0))
+                .ok_or_else(|| InvalidQuery("Missing IN subquery output".into()))?;
+            let name = format!("join_{}", ctx.get_next_processor_id());
+            let join = JoinProcessorFactory::in_subquery(name.clone(), *expr);
+            pipeline.add_processor(Box::new(join), name.clone());
+            pipeline.connect_nodes(input.0, input.1, name.clone(), LEFT_JOIN_PORT);
+            pipeline.connect_nodes(inner.node, inner.port, name.clone(), RIGHT_JOIN_PORT);
+            name
+        }
+        expr => {
+            let name = format!("select--{}", ctx.get_next_processor_id());
+            let selection = SelectionProcessorFactory::new(
+                name.clone(),
+                expr,
+                ctx.udfs.clone(),
+                ctx.runtime.clone(),
+            );
+            pipeline.add_processor(Box::new(selection), name.clone());
+            pipeline.connect_nodes(input.0, input.1, name.clone(), DEFAULT_PORT_HANDLE);
+            name
+        }
+    };
+    Ok((name, DEFAULT_PORT_HANDLE))
+}
+
+fn has_in_subquery(expr: &Expr) -> bool {
+    match expr {
+        Expr::InSubquery { negated: false, .. } => true,
+        Expr::Nested(inner) => has_in_subquery(inner),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => has_in_subquery(left) || has_in_subquery(right),
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

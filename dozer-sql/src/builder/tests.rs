@@ -1,6 +1,27 @@
 use super::statement_to_pipeline;
 use crate::{errors::PipelineError, tests::utils::create_test_runtime};
 use dozer_core::app::AppPipeline;
+
+#[test]
+fn test_in_subquery_pipeline() {
+    let mut pipeline = AppPipeline::new_with_default_flags();
+    let context = statement_to_pipeline(
+        "SELECT * INTO result FROM users u WHERE u.age IN (18, 21)
+         AND (u.id IN (SELECT user_id AS id FROM members WHERE active = true))",
+        &mut pipeline,
+        None,
+        vec![],
+        create_test_runtime(),
+    )
+    .unwrap();
+    assert_eq!(
+        pipeline.get_entry_points_sources_names(),
+        ["users", "members"]
+    );
+    assert_eq!(context.output_tables_map.len(), 1);
+    assert!(context.output_tables_map.contains_key("result"));
+}
+
 #[test]
 #[should_panic]
 fn disallow_zero_outgoing_ndes() {
