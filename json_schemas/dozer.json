@@ -98,10 +98,11 @@
     },
     "udfs": {
       "description": "UDF specific configuration (eg. !Onnx)",
-      "type": "array",
-      "items": {
-        "$ref": "#/definitions/UdfConfig"
-      }
+      "allOf": [
+        {
+          "$ref": "#/definitions/Udfs"
+        }
+      ]
     },
     "version": {
       "type": "integer",
@@ -2081,6 +2082,52 @@
           "properties": {
             "JavaScript": {
               "$ref": "#/definitions/JavaScriptConfig2"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "Wasm"
+          ],
+          "properties": {
+            "Wasm": {
+              "type": "object",
+              "required": [
+                "path"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Udfs": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/UdfConfig"
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "wasm"
+          ],
+          "properties": {
+            "wasm": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
             }
           },
           "additionalProperties": false

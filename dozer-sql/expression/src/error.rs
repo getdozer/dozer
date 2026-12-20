@@ -20,6 +20,8 @@ pub enum Error {
     InvalidIdent(Vec<Ident>),
     #[error("Unknown function: {0}")]
     UnknownFunction(String),
+    #[error("WASM UDF {name}: {message}")]
+    Wasm { name: String, message: String },
     #[error("Missing leading field in interval")]
     MissingLeadingFieldInInterval,
     #[error("Unsupported SQL unary operator: {0:?}")]
