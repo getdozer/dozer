@@ -430,16 +430,19 @@ impl Expression {
                 pattern,
                 escape: _,
             } => get_like_operator_type(arg, pattern, schema),
-            Expression::InList {
-                expr: _,
-                list: _,
-                negated: _,
-            } => Ok(ExpressionType::new(
-                FieldType::Boolean,
-                false,
-                SourceDefinition::Dynamic,
-                false,
-            )),
+            Expression::InList { expr, list, .. } => {
+                let mut nullable = false;
+                for arg in std::iter::once(expr.as_ref()).chain(list) {
+                    nullable |= matches!(arg, Expression::Literal(Field::Null))
+                        || arg.get_type(schema)?.nullable;
+                }
+                Ok(ExpressionType::new(
+                    FieldType::Boolean,
+                    nullable,
+                    SourceDefinition::Dynamic,
+                    false,
+                ))
+            }
             Expression::Cast { arg, typ } => typ.get_return_type(schema, arg),
             Expression::GeoFunction { fun, args } => get_geo_function_type(fun, args, schema),
             Expression::DateTimeFunction { fun, arg } => {

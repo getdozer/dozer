@@ -36,8 +36,14 @@ pub struct JoinProcessorFactory {
     id: String,
     left: Option<NameOrAlias>,
     right: Option<NameOrAlias>,
-    join_operator: SqlJoinOperator,
+    condition: JoinCondition,
     enable_probabilistic_optimizations: bool,
+}
+
+#[derive(Debug)]
+enum JoinCondition {
+    Join(SqlJoinOperator),
+    InSubquery(SqlExpr),
 }
 
 impl JoinProcessorFactory {
@@ -52,9 +58,42 @@ impl JoinProcessorFactory {
             id,
             left,
             right,
-            join_operator,
+            condition: JoinCondition::Join(join_operator),
             enable_probabilistic_optimizations,
         }
+    }
+
+    pub(crate) fn in_subquery(id: String, column: SqlExpr) -> Self {
+        Self {
+            id,
+            left: None,
+            right: None,
+            condition: JoinCondition::InSubquery(column),
+            enable_probabilistic_optimizations: false,
+        }
+    }
+
+    fn input_schemas(
+        &self,
+        input: &HashMap<PortHandle, Schema>,
+    ) -> Result<(Schema, Schema), PipelineError> {
+        let schema = |port, name: &Option<NameOrAlias>| -> Result<Schema, PipelineError> {
+            let schema = input
+                .get(&port)
+                .ok_or(PipelineError::InvalidPortHandle(port))?;
+            Ok(match name {
+                Some(name) => extend_schema_source_def(schema, name),
+                None => schema.clone(),
+            })
+        };
+        let left = schema(LEFT_JOIN_PORT, &self.left)?;
+        let right = schema(RIGHT_JOIN_PORT, &self.right)?;
+        if matches!(self.condition, JoinCondition::InSubquery(_)) && right.fields.len() != 1 {
+            return Err(PipelineError::InvalidQuery(
+                "IN subquery must return exactly one column".into(),
+            ));
+        }
+        Ok((left, right))
     }
 }
 
@@ -80,31 +119,11 @@ impl ProcessorFactory for JoinProcessorFactory {
         _output_port: &PortHandle,
         input_schemas: &HashMap<PortHandle, Schema>,
     ) -> Result<Schema, BoxedError> {
-        let mut left_schema = input_schemas
-            .get(&LEFT_JOIN_PORT)
-            .ok_or(PipelineError::InternalError(
-                "Invalid Product".to_string().into(),
-            ))?
-            .clone();
-
-        if let Some(left_table_name) = &self.left {
-            left_schema = extend_schema_source_def(&left_schema, left_table_name);
+        let (left, right) = self.input_schemas(input_schemas)?;
+        match self.condition {
+            JoinCondition::InSubquery(_) => Ok(left),
+            JoinCondition::Join(_) => Ok(append_schema(&left, &right)),
         }
-
-        let mut right_schema = input_schemas
-            .get(&RIGHT_JOIN_PORT)
-            .ok_or(PipelineError::InternalError(
-                "Invalid Product".to_string().into(),
-            ))?
-            .clone();
-
-        if let Some(right_table_name) = &self.right {
-            right_schema = extend_schema_source_def(&right_schema, right_table_name);
-        }
-
-        let output_schema = append_schema(&left_schema, &right_schema);
-
-        Ok(output_schema)
     }
 
     async fn build(
@@ -113,48 +132,49 @@ impl ProcessorFactory for JoinProcessorFactory {
         _output_schemas: HashMap<PortHandle, dozer_types::types::Schema>,
         _event_hub: EventHub,
     ) -> Result<Box<dyn Processor>, BoxedError> {
-        let (join_type, join_constraint) = match &self.join_operator {
-            SqlJoinOperator::Inner(constraint) => (JoinType::Inner, constraint),
-            SqlJoinOperator::LeftOuter(constraint) => (JoinType::LeftOuter, constraint),
-            SqlJoinOperator::RightOuter(constraint) => (JoinType::RightOuter, constraint),
-            _ => return Err(PipelineError::JoinError(JoinError::UnsupportedJoinType).into()),
-        };
-
-        let expression = match join_constraint {
-            SqlJoinConstraint::On(expression) => expression,
-            _ => {
-                return Err(
-                    PipelineError::JoinError(JoinError::UnsupportedJoinConstraintType).into(),
+        let (left_schema, right_schema) = self.input_schemas(&input_schemas)?;
+        let (join_type, keys) = match &self.condition {
+            JoinCondition::InSubquery(column) => {
+                // Only the outer schema participates in name resolution. The inner
+                // column is addressed by position, regardless of its alias.
+                let ident = match column {
+                    SqlExpr::Identifier(name) => std::slice::from_ref(name),
+                    SqlExpr::CompoundIdentifier(names) => names.as_slice(),
+                    _ => {
+                        return Err(PipelineError::InvalidQuery(
+                            "IN subquery requires a column on the left".into(),
+                        )
+                        .into())
+                    }
+                };
+                let left = get_field_index(ident, &left_schema)?
+                    .ok_or_else(|| JoinError::InvalidFieldSpecified(column.to_string()))?;
+                (JoinType::LeftSemi, (vec![left], vec![0]))
+            }
+            JoinCondition::Join(operator) => {
+                let (join_type, constraint) = match operator {
+                    SqlJoinOperator::Inner(c) => (JoinType::Inner, c),
+                    SqlJoinOperator::LeftOuter(c) => (JoinType::LeftOuter, c),
+                    SqlJoinOperator::RightOuter(c) => (JoinType::RightOuter, c),
+                    _ => {
+                        return Err(PipelineError::JoinError(JoinError::UnsupportedJoinType).into())
+                    }
+                };
+                let SqlJoinConstraint::On(expression) = constraint else {
+                    return Err(
+                        PipelineError::JoinError(JoinError::UnsupportedJoinConstraintType).into(),
+                    );
+                };
+                (
+                    join_type,
+                    parse_join_constraint(expression, &left_schema, &right_schema)?,
                 )
             }
         };
 
-        let mut left_schema = input_schemas
-            .get(&LEFT_JOIN_PORT)
-            .ok_or(PipelineError::InternalError(
-                "Invalid Product".to_string().into(),
-            ))?
-            .clone();
-        if let Some(left_table_name) = &self.left {
-            left_schema = extend_schema_source_def(&left_schema, left_table_name);
-        }
-
-        let mut right_schema = input_schemas
-            .get(&RIGHT_JOIN_PORT)
-            .ok_or(PipelineError::InternalError(
-                "Invalid Product".to_string().into(),
-            ))?
-            .clone();
-        if let Some(right_table_name) = &self.right {
-            right_schema = extend_schema_source_def(&right_schema, right_table_name);
-        }
-
-        let (left_join_key_indexes, right_join_key_indexes) =
-            parse_join_constraint(expression, &left_schema, &right_schema)?;
-
         let join_operator = JoinOperator::new(
             join_type,
-            (left_join_key_indexes, right_join_key_indexes),
+            keys,
             (&left_schema, &right_schema),
             self.enable_probabilistic_optimizations,
         )?;

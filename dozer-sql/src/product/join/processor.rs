@@ -61,6 +61,12 @@ impl Processor for ProductProcessor {
                     self.update_eviction_index(lifetime);
                 }
 
+                if self.join_operator.is_left_semi()
+                    && from_branch == JoinBranch::Right
+                    && old == new
+                {
+                    return Ok(());
+                }
                 let mut old_records = self.join_operator.delete(from_branch, &old, &old);
 
                 let new_records = self
@@ -68,6 +74,18 @@ impl Processor for ProductProcessor {
                     .insert(from_branch, &new, &new)
                     .map_err(PipelineError::JoinError)?;
 
+                if self.join_operator.is_left_semi()
+                    && from_branch == JoinBranch::Left
+                    && !old_records.is_empty()
+                    && !new_records.is_empty()
+                {
+                    fw.send(TableOperation {
+                        id: op.id,
+                        op: Operation::Update { old, new },
+                        port: DEFAULT_PORT_HANDLE,
+                    });
+                    return Ok(());
+                }
                 old_records.extend(new_records);
                 old_records
             }
@@ -114,7 +132,7 @@ mod tests {
 
     use dozer_core::{event::EventHub, node::ProcessorFactory};
     use dozer_sql_expression::builder::NameOrAlias;
-    use dozer_sql_expression::sqlparser::ast::JoinOperator as SqlJoinOperator;
+    use dozer_sql_expression::sqlparser::ast::{Expr, Ident, JoinOperator as SqlJoinOperator};
     use dozer_types::types::{Field, FieldDefinition, Record, Schema};
 
     use crate::product::join::{
@@ -180,7 +198,7 @@ mod tests {
     impl Executor {
         async fn new(kind: JoinType) -> Self {
             let left_schema = create_schema("left");
-            let right_schema = create_schema("right");
+            let mut right_schema = create_schema("right");
 
             let stmt = get_select(
                 "SELECT left.joinkey FROM left INNER JOIN right ON left.joinkey = right.joinkey",
@@ -191,18 +209,29 @@ mod tests {
             let SqlJoinOperator::Inner(constraint) = join_op else {
                 unreachable!()
             };
-            let join_op = match kind {
-                JoinType::Inner => SqlJoinOperator::Inner(constraint),
-                JoinType::LeftOuter => SqlJoinOperator::LeftOuter(constraint),
-                JoinType::RightOuter => SqlJoinOperator::RightOuter(constraint),
+            let factory = match kind {
+                JoinType::LeftSemi => {
+                    right_schema.fields.truncate(1);
+                    JoinProcessorFactory::in_subquery(
+                        "test".into(),
+                        Expr::Identifier(Ident::new("joinkey")),
+                    )
+                }
+                _ => {
+                    let join_op = match kind {
+                        JoinType::LeftOuter => SqlJoinOperator::LeftOuter(constraint),
+                        JoinType::RightOuter => SqlJoinOperator::RightOuter(constraint),
+                        _ => SqlJoinOperator::Inner(constraint),
+                    };
+                    JoinProcessorFactory::new(
+                        "test".into(),
+                        Some(NameOrAlias("left".into(), None)),
+                        Some(NameOrAlias("right".into(), None)),
+                        join_op,
+                        false,
+                    )
+                }
             };
-            let factory = JoinProcessorFactory::new(
-                "test".into(),
-                Some(NameOrAlias("left".into(), None)),
-                Some(NameOrAlias("right".into(), None)),
-                join_op,
-                false,
-            );
 
             let schemas = [
                 (LEFT_JOIN_PORT, left_schema),
@@ -210,6 +239,15 @@ mod tests {
             ]
             .into_iter()
             .collect();
+            if kind == JoinType::LeftSemi {
+                assert_eq!(
+                    factory
+                        .get_output_schema(&DEFAULT_PORT_HANDLE, &schemas)
+                        .await
+                        .unwrap(),
+                    create_schema("left")
+                );
+            }
             let processor = factory
                 .build(schemas, HashMap::new(), EventHub::new(1))
                 .await
@@ -270,6 +308,58 @@ mod tests {
         let mut values = left.values;
         values.extend(right.values);
         Record::new(values)
+    }
+
+    #[tokio::test]
+    async fn test_in_subquery_membership() {
+        use JoinSide::{Left, Right};
+        let mut exec = Executor::new(JoinType::LeftSemi).await;
+        let (row, ops) = exec.insert(Left, &[Field::UInt(1), Field::UInt(10)]);
+        assert!(ops.is_empty());
+        let (key, ops) = exec.insert(Right, &[Field::UInt(1)]);
+        assert_eq!(ops, [Operation::Insert { new: row.clone() }]);
+        let (duplicate, ops) = exec.insert(Right, &[Field::UInt(1)]);
+        assert!(ops.is_empty());
+        assert!(exec.delete(Right, duplicate).is_empty());
+
+        let (updated, ops) = exec.update(Left, row.clone(), &[Field::UInt(1), Field::UInt(11)]);
+        assert_eq!(
+            ops,
+            [Operation::Update {
+                old: row,
+                new: updated.clone()
+            }]
+        );
+        let (key, ops) = exec.update(Right, key, &[Field::UInt(2)]);
+        assert_eq!(ops, [Operation::Delete { old: updated }]);
+        let (row, ops) = exec.insert(Left, &[Field::UInt(2), Field::UInt(12)]);
+        assert_eq!(ops, [Operation::Insert { new: row.clone() }]);
+        let (outside, ops) = exec.update(Left, row.clone(), &[Field::UInt(3), Field::UInt(12)]);
+        assert_eq!(ops, [Operation::Delete { old: row.clone() }]);
+        let (_, ops) = exec.update(Left, outside, &row.values);
+        assert_eq!(ops, [Operation::Insert { new: row.clone() }]);
+        assert_eq!(exec.delete(Right, key), [Operation::Delete { old: row }]);
+        assert!(exec.insert(Right, &[Field::Null]).1.is_empty());
+        assert!(exec
+            .insert(Left, &[Field::Null, Field::UInt(13)])
+            .1
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_in_subquery_requires_one_column() {
+        let factory = JoinProcessorFactory::in_subquery(
+            "test".into(),
+            Expr::Identifier(Ident::new("joinkey")),
+        );
+        let schemas = HashMap::from([
+            (LEFT_JOIN_PORT, create_schema("left")),
+            (RIGHT_JOIN_PORT, create_schema("right")),
+        ]);
+        assert!(factory
+            .get_output_schema(&DEFAULT_PORT_HANDLE, &schemas)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
