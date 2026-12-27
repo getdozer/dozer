@@ -200,7 +200,7 @@ def main():
 
     # 7. End card
     clips.append(end_card(
-        "https://youtu.be/pVfyMfNrlD4",
+        "https://github.com/getdozer/dozer  (video coming to YouTube)",
         "https://github.com/getdozer/dozer",
         5.0))
 
