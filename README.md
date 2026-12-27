@@ -51,3 +51,15 @@ Full documentation can be found [here](https://github.com/getdozer/dozer/blob/ma
 | Big Query  | ✅            |                     |
 | Oracle     | ✅            | **Enterprise Only** |
 | Aerospike  | ✅            | **Enterprise Only** |
+
+## Community Videos
+
+Watch the animated introduction to Dozer:
+
+[**Dozer Intro Video**](dozer_intro_video.mp4)
+
+**`dozer_intro_video.mp4`** (1920×1080, 53s) — animated overview of what Dozer does, its standout features, supported sources/sinks, practical use cases, live dashboard screenshots, and a compact Getting Started config-file demo.
+
+The video is generated from `scripts/make_intro_video.py` using MoviePy. Re-run the script to regenerate it after any visual or content changes.
+
+> **Status vs issue #1631:** Overview + demo + repo link are done. The one remaining acceptance criterion — releasing the video on a YouTube channel — is pending the operator (needs your YouTube account). Once you share the YouTube URL, it can be added to the end card and the video re-rendered.
