@@ -719,6 +719,45 @@ fn test_membership_duplicate_inserts_emit_once() {
 }
 
 #[test]
+fn test_membership_batch_retracts_only_after_last_duplicate() {
+    let member = membership_record(7);
+    let mut events = vec![
+        (
+            1,
+            Operation::BatchInsert {
+                new: vec![member.clone(), member.clone()],
+            },
+        ),
+        (
+            DEFAULT_PORT_HANDLE,
+            Operation::Insert {
+                new: member.clone(),
+            },
+        ),
+        (
+            1,
+            Operation::Delete {
+                old: member.clone(),
+            },
+        ),
+    ];
+    let projected = Record::new(vec![Field::Int(7)]);
+    let insert = Operation::Insert {
+        new: projected.clone(),
+    };
+    assert_eq!(
+        execute_membership_events(events.clone()),
+        vec![insert.clone()]
+    );
+
+    events.push((1, Operation::Delete { old: member }));
+    assert_eq!(
+        execute_membership_events(events),
+        vec![insert, Operation::Delete { old: projected }]
+    );
+}
+
+#[test]
 fn test_membership_duplicate_removal_retracts_only_last_match() {
     let member = membership_record(7);
     let output = execute_membership_events(vec![
