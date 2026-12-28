@@ -1,7 +1,7 @@
+use self::filter::insert_filter;
 use crate::aggregation::factory::AggregationProcessorFactory;
 use crate::builder::PipelineError::InvalidQuery;
 use crate::errors::PipelineError;
-use crate::selection::factory::SelectionProcessorFactory;
 use dozer_core::app::AppPipeline;
 use dozer_core::node::PortHandle;
 use dozer_core::DEFAULT_PORT_HANDLE;
@@ -256,9 +256,6 @@ fn select_to_pipeline(
 
     let gen_agg_name = format!("agg--{}", query_ctx.get_next_processor_id());
 
-    let gen_selection_name = format!("select--{}", query_ctx.get_next_processor_id());
-    let (gen_product_name, product_output_port) = output_node;
-
     for (source_name, processor_name, processor_port) in input_nodes {
         if let Some(table_info) = query_ctx
             .pipeline_map
@@ -292,38 +289,12 @@ fn select_to_pipeline(
 
     pipeline.add_processor(Box::new(aggregation), gen_agg_name.clone());
 
-    // Where clause
-    if let Some(selection) = select.selection {
-        let selection = SelectionProcessorFactory::new(
-            gen_selection_name.clone(),
-            selection,
-            query_ctx.udfs.clone(),
-            query_ctx.runtime.clone(),
-        );
-
-        pipeline.add_processor(Box::new(selection), gen_selection_name.clone());
-
-        pipeline.connect_nodes(
-            gen_product_name,
-            product_output_port,
-            gen_selection_name.clone(),
-            DEFAULT_PORT_HANDLE,
-        );
-
-        pipeline.connect_nodes(
-            gen_selection_name,
-            DEFAULT_PORT_HANDLE,
-            gen_agg_name.clone(),
-            DEFAULT_PORT_HANDLE,
-        );
-    } else {
-        pipeline.connect_nodes(
-            gen_product_name,
-            product_output_port,
-            gen_agg_name.clone(),
-            DEFAULT_PORT_HANDLE,
-        );
-    }
+    let (source, port) = match select.selection {
+        Some(predicate) => insert_filter(predicate, output_node, pipeline, query_ctx, pipeline_idx)
+            .map_err(|err| *err)?,
+        None => output_node,
+    };
+    pipeline.connect_nodes(source, port, gen_agg_name.clone(), DEFAULT_PORT_HANDLE);
 
     query_ctx.pipeline_map.insert(
         (pipeline_idx, table_info.name.0.to_string()),
@@ -559,6 +530,7 @@ struct ConnectionInfo {
 }
 
 mod common;
+mod filter;
 mod from;
 mod join;
 mod table_operator;
