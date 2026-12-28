@@ -9,7 +9,6 @@ use dozer_core::node::{
 use dozer_core::DEFAULT_PORT_HANDLE;
 use dozer_types::chrono::DateTime;
 use dozer_types::errors::internal::BoxedError;
-use dozer_types::log::debug;
 use dozer_types::models::ingestion_types::IngestionMessage;
 use dozer_types::node::OpIdentifier;
 use dozer_types::ordered_float::OrderedFloat;
@@ -21,6 +20,8 @@ use tokio::sync::mpsc::Sender;
 
 use std::collections::HashMap;
 use std::future::pending;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use crate::builder::statement_to_pipeline;
 use crate::tests::utils::create_test_runtime;
@@ -29,12 +30,7 @@ use crate::tests::utils::create_test_runtime;
 #[derive(Debug)]
 pub struct TestSourceFactory {
     output_ports: Vec<PortHandle>,
-}
-
-impl TestSourceFactory {
-    pub fn new(output_ports: Vec<PortHandle>) -> Self {
-        Self { output_ports }
-    }
+    rows: Vec<(PortHandle, i64)>,
 }
 
 impl SourceFactory for TestSourceFactory {
@@ -96,12 +92,12 @@ impl SourceFactory for TestSourceFactory {
         _event_hub: EventHub,
         _state: Option<Vec<u8>>,
     ) -> Result<Box<dyn Source>, BoxedError> {
-        Ok(Box::new(TestSource {}))
+        Ok(Box::new(TestSource(self.rows.clone())))
     }
 }
 
 #[derive(Debug)]
-pub struct TestSource {}
+pub struct TestSource(Vec<(PortHandle, i64)>);
 
 #[async_trait]
 impl Source for TestSource {
@@ -114,15 +110,15 @@ impl Source for TestSource {
         sender: Sender<(PortHandle, IngestionMessage)>,
         _last_checkpoint: Option<OpIdentifier>,
     ) -> Result<(), BoxedError> {
-        for _ in 0..10 {
+        for &(port, customer) in &self.0 {
             sender
                 .send((
-                    DEFAULT_PORT_HANDLE,
+                    port,
                     IngestionMessage::OperationEvent {
-                        table_index: 0,
+                        table_index: port as usize,
                         op: Operation::Insert {
                             new: Record::new(vec![
-                                Field::Int(0),
+                                Field::Int(customer),
                                 Field::String("Italy".to_string()),
                                 Field::Float(OrderedFloat(5.5)),
                                 Field::Timestamp(
@@ -141,20 +137,12 @@ impl Source for TestSource {
 }
 
 #[derive(Debug)]
-pub struct TestSinkFactory {
-    input_ports: Vec<PortHandle>,
-}
-
-impl TestSinkFactory {
-    pub fn new(input_ports: Vec<PortHandle>) -> Self {
-        Self { input_ports }
-    }
-}
+pub struct TestSinkFactory(mpsc::Sender<Operation>);
 
 #[async_trait]
 impl SinkFactory for TestSinkFactory {
     fn get_input_ports(&self) -> Vec<PortHandle> {
-        self.input_ports.clone()
+        vec![DEFAULT_PORT_HANDLE]
     }
 
     fn get_input_port_name(&self, _port: &PortHandle) -> String {
@@ -166,7 +154,7 @@ impl SinkFactory for TestSinkFactory {
         _input_schemas: HashMap<PortHandle, Schema>,
         _event_hub: EventHub,
     ) -> Result<Box<dyn Sink>, BoxedError> {
-        Ok(Box::new(TestSink {}))
+        Ok(Box::new(TestSink(self.0.clone())))
     }
 
     fn prepare(&self, _input_schemas: HashMap<PortHandle, Schema>) -> Result<(), BoxedError> {
@@ -179,11 +167,11 @@ impl SinkFactory for TestSinkFactory {
 }
 
 #[derive(Debug)]
-pub struct TestSink {}
+pub struct TestSink(mpsc::Sender<Operation>);
 
 impl Sink for TestSink {
     fn process(&mut self, op: TableOperation) -> Result<(), BoxedError> {
-        println!("Sink: {:?}", op);
+        self.0.send(op.op)?;
         Ok(())
     }
 
@@ -219,39 +207,34 @@ impl Sink for TestSink {
     }
 }
 
-#[test]
-fn test_pipeline_builder() {
+fn run_pipeline(
+    sql: &str,
+    tables: &[&str],
+    rows: &[(PortHandle, i64)],
+) -> Result<Vec<Operation>, BoxedError> {
     let mut pipeline = AppPipeline::new_with_default_flags();
     let runtime = create_test_runtime();
-    let context = statement_to_pipeline(
-        "SELECT t.Spending  \
-        FROM TTL(TUMBLE(users, timestamp, '5 MINUTES'), timestamp, '1 MINUTE') t JOIN users u on t.CustomerID=u.CustomerID \
-         WHERE t.Spending >= 1",
-        &mut pipeline,
-        Some("results".to_string()),
-        vec![],
-        runtime.clone()
-    )
-    .unwrap();
+    let output_name = Some("results".to_string());
+    let context = statement_to_pipeline(sql, &mut pipeline, output_name, vec![], runtime.clone())?;
 
     let table_info = context.output_tables_map.get("results").unwrap();
 
     let mut asm = AppSourceManager::new();
+    let mappings = tables
+        .iter()
+        .zip(0..)
+        .map(|(name, port)| (name.to_string(), port))
+        .collect();
     asm.add(
-        Box::new(TestSourceFactory::new(vec![DEFAULT_PORT_HANDLE])),
-        AppSourceMappings::new(
-            "mem".to_string(),
-            vec![("users".to_string(), DEFAULT_PORT_HANDLE)]
-                .into_iter()
-                .collect(),
-        ),
-    )
-    .unwrap();
+        Box::new(TestSourceFactory {
+            output_ports: (0..tables.len() as PortHandle).collect(),
+            rows: rows.to_vec(),
+        }),
+        AppSourceMappings::new("mem".to_string(), mappings),
+    )?;
 
-    pipeline.add_sink(
-        Box::new(TestSinkFactory::new(vec![DEFAULT_PORT_HANDLE])),
-        "sink".to_string(),
-    );
+    let (output, results) = mpsc::channel();
+    pipeline.add_sink(Box::new(TestSinkFactory(output)), "sink".to_string());
     pipeline.connect_nodes(
         table_info.node.clone(),
         table_info.port,
@@ -262,21 +245,72 @@ fn test_pipeline_builder() {
     let mut app = App::new(asm);
     app.add_pipeline(pipeline);
 
-    let dag = app.into_dag().unwrap();
+    let dag = app.into_dag()?;
+    let executor = runtime.block_on(DagExecutor::new(dag, Default::default()))?;
+    let handle =
+        runtime.block_on(executor.start(pending::<()>(), Default::default(), runtime.clone()))?;
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || done.send(handle.join()));
+    finished.recv_timeout(Duration::from_secs(10))??;
+    Ok(results.try_iter().collect())
+}
 
-    let now = std::time::Instant::now();
+#[test]
+fn test_pipeline_builder() {
+    run_pipeline(
+        "SELECT t.Spending  \
+        FROM TTL(TUMBLE(users, timestamp, '5 MINUTES'), timestamp, '1 MINUTE') t JOIN users u on t.CustomerID=u.CustomerID \
+         WHERE t.Spending >= 1",
+        &["users"],
+        &[(0, 0); 10],
+    )
+    .unwrap();
+}
 
-    let runtime_clone = runtime.clone();
-    let handle = runtime.block_on(async move {
-        DagExecutor::new(dag, Default::default())
-            .await
-            .unwrap()
-            .start(pending::<()>(), Default::default(), runtime_clone)
-            .await
-            .unwrap()
-    });
-    handle.join().unwrap();
+#[test]
+fn test_in_subquery_pipeline() {
+    // One source, two ports. Only the outer multiplicity should reach the sink.
+    let outer = [1, 2, 2, 3, 4].map(|id| (0, id));
+    let inner = [1, 2, 2, 3].map(|id| (1, id));
+    let rows = [outer.as_slice(), inner.as_slice()].concat();
+    for (predicate, expected) in [
+        (
+            "CustomerID IN (SELECT CustomerID FROM inner_tbl)",
+            vec![1, 2, 2, 3],
+        ),
+        (
+            "CustomerID < 3 AND CustomerID IN \
+             (SELECT CustomerID FROM inner_tbl WHERE CustomerID > 1)",
+            vec![2, 2],
+        ),
+    ] {
+        let sql = format!("SELECT CustomerID FROM outer_tbl WHERE {predicate}");
+        let operations = run_pipeline(&sql, &["outer_tbl", "inner_tbl"], &rows).unwrap();
+        let mut actual: Vec<_> = operations
+            .into_iter()
+            .map(|op| match op {
+                Operation::Insert { new } => match new.values.as_slice() {
+                    [Field::Int(id)] => *id,
+                    values => panic!("unexpected projection: {values:?}"),
+                },
+                other => panic!("unexpected operation: {other:?}"),
+            })
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, expected, "{sql}");
+    }
+}
 
-    let elapsed = now.elapsed();
-    debug!("Elapsed: {:.2?}", elapsed);
+#[test]
+fn test_in_subquery_schema_errors() {
+    for (columns, error) in [
+        ("CustomerID, Country", "one column"),
+        ("Country", "same type"),
+    ] {
+        let sql = format!(
+            "SELECT CustomerID FROM outer_tbl WHERE CustomerID IN (SELECT {columns} FROM inner_tbl)"
+        );
+        let err = run_pipeline(&sql, &["outer_tbl", "inner_tbl"], &[]).unwrap_err();
+        assert!(err.to_string().contains(error), "{err}");
+    }
 }
