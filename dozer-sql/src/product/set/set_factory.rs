@@ -21,6 +21,7 @@ pub struct SetProcessorFactory {
     id: String,
     set_quantifier: SetQuantifier,
     enable_probabilistic_optimizations: bool,
+    unary: bool,
 }
 
 impl SetProcessorFactory {
@@ -34,6 +35,17 @@ impl SetProcessorFactory {
             id,
             set_quantifier,
             enable_probabilistic_optimizations,
+            unary: false,
+        }
+    }
+
+    /// Exact membership counts for a single projected subquery stream.
+    pub fn distinct_membership(id: String) -> Self {
+        Self {
+            id,
+            set_quantifier: SetQuantifier::None,
+            enable_probabilistic_optimizations: false,
+            unary: true,
         }
     }
 }
@@ -48,7 +60,11 @@ impl ProcessorFactory for SetProcessorFactory {
         "Set".to_string()
     }
     fn get_input_ports(&self) -> Vec<PortHandle> {
-        vec![0, 1]
+        if self.unary {
+            vec![DEFAULT_PORT_HANDLE]
+        } else {
+            vec![0, 1]
+        }
     }
 
     fn get_output_ports(&self) -> Vec<PortHandle> {
@@ -60,6 +76,12 @@ impl ProcessorFactory for SetProcessorFactory {
         _output_port: &PortHandle,
         input_schemas: &HashMap<PortHandle, Schema>,
     ) -> Result<Schema, BoxedError> {
+        if self.unary {
+            return input_schemas
+                .get(&DEFAULT_PORT_HANDLE)
+                .cloned()
+                .ok_or_else(|| PipelineError::InvalidPortHandle(DEFAULT_PORT_HANDLE).into());
+        }
         let output_columns = validate_set_operation_input_schemas(input_schemas)?;
 
         let output_schema = Schema {
@@ -84,6 +106,31 @@ impl ProcessorFactory for SetProcessorFactory {
             },
             self.enable_probabilistic_optimizations,
         )?))
+    }
+}
+
+#[cfg(test)]
+mod membership_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unary_membership_preserves_schema_and_requires_its_input() {
+        let factory = SetProcessorFactory::distinct_membership("membership".to_string());
+        assert_eq!(factory.get_input_ports(), vec![DEFAULT_PORT_HANDLE]);
+        assert!(!factory.enable_probabilistic_optimizations);
+        let schema = Schema::default();
+        let inputs = HashMap::from([(DEFAULT_PORT_HANDLE, schema.clone())]);
+        assert_eq!(
+            factory
+                .get_output_schema(&DEFAULT_PORT_HANDLE, &inputs)
+                .await
+                .unwrap(),
+            schema
+        );
+        assert!(factory
+            .get_output_schema(&DEFAULT_PORT_HANDLE, &HashMap::new())
+            .await
+            .is_err());
     }
 }
 
