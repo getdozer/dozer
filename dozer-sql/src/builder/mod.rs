@@ -1,11 +1,16 @@
 use crate::aggregation::factory::AggregationProcessorFactory;
 use crate::builder::PipelineError::InvalidQuery;
 use crate::errors::PipelineError;
+use crate::product::join::{
+    factory::{LEFT_JOIN_PORT, RIGHT_JOIN_PORT},
+    semi::SemiJoinFactory,
+};
 use crate::selection::factory::SelectionProcessorFactory;
 use dozer_core::app::AppPipeline;
 use dozer_core::node::PortHandle;
 use dozer_core::DEFAULT_PORT_HANDLE;
 use dozer_sql_expression::builder::{ExpressionBuilder, NameOrAlias};
+use dozer_sql_expression::sqlparser::ast::{BinaryOperator, Expr};
 use dozer_sql_expression::sqlparser::ast::{SetOperator, SetQuantifier, TableFactor};
 use dozer_types::models::udf_config::UdfConfig;
 
@@ -234,6 +239,84 @@ fn query_to_pipeline(
     Ok(())
 }
 
+// A positive IN under AND can discard rows immediately. Under OR or NOT
+// that would change the result, so leave those to the expression checker.
+fn filter_input(
+    predicate: Expr,
+    input: (String, PortHandle),
+    pipeline: &mut AppPipeline,
+    ctx: &mut QueryContext,
+    idx: usize,
+) -> Result<(String, PortHandle), PipelineError> {
+    match predicate {
+        Expr::Nested(inner) => filter_input(*inner, input, pipeline, ctx, idx),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } if contains_semi_join(&left) || contains_semi_join(&right) => {
+            let input = filter_input(*left, input, pipeline, ctx, idx)?;
+            filter_input(*right, input, pipeline, ctx, idx)
+        }
+        Expr::InSubquery {
+            expr,
+            subquery,
+            negated: false,
+        } => {
+            let name = format!("semi--{}", ctx.get_next_processor_id());
+            // Keep the subquery's CTEs and result name local, while allocating
+            // processor IDs and recording source dependencies in the same DAG.
+            let outer_tables = ctx.pipeline_map.clone();
+            let result = query_to_pipeline(
+                TableInfo {
+                    name: NameOrAlias(name.clone(), None),
+                    override_name: None,
+                },
+                *subquery,
+                pipeline,
+                ctx,
+                idx,
+                false,
+            );
+            let inner = std::mem::replace(&mut ctx.pipeline_map, outer_tables);
+            result?;
+            let rhs = inner
+                .get(&(idx, name.clone()))
+                .ok_or_else(|| InvalidQuery("Expected a SELECT as the IN subquery".into()))?;
+            let join = SemiJoinFactory::new(name.clone(), *expr)?;
+            pipeline.add_processor(Box::new(join), name.clone());
+            pipeline.connect_nodes(input.0, input.1, name.clone(), LEFT_JOIN_PORT);
+            pipeline.connect_nodes(rhs.node.clone(), rhs.port, name.clone(), RIGHT_JOIN_PORT);
+            Ok((name, DEFAULT_PORT_HANDLE))
+        }
+        predicate => {
+            let name = format!("select--{}", ctx.get_next_processor_id());
+            let filter = SelectionProcessorFactory::new(
+                name.clone(),
+                predicate,
+                ctx.udfs.clone(),
+                ctx.runtime.clone(),
+            );
+            pipeline.add_processor(Box::new(filter), name.clone());
+            pipeline.connect_nodes(input.0, input.1, name.clone(), DEFAULT_PORT_HANDLE);
+            Ok((name, DEFAULT_PORT_HANDLE))
+        }
+    }
+}
+
+fn contains_semi_join(predicate: &Expr) -> bool {
+    match predicate {
+        Expr::Nested(inner) => contains_semi_join(inner),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => contains_semi_join(left) || contains_semi_join(right),
+        Expr::InSubquery { negated: false, .. } => true,
+        _ => false,
+    }
+}
+
 fn select_to_pipeline(
     table_info: TableInfo,
     select: Select,
@@ -255,9 +338,6 @@ fn select_to_pipeline(
     let output_node = connection_info.output_node;
 
     let gen_agg_name = format!("agg--{}", query_ctx.get_next_processor_id());
-
-    let gen_selection_name = format!("select--{}", query_ctx.get_next_processor_id());
-    let (gen_product_name, product_output_port) = output_node;
 
     for (source_name, processor_name, processor_port) in input_nodes {
         if let Some(table_info) = query_ctx
@@ -292,38 +372,11 @@ fn select_to_pipeline(
 
     pipeline.add_processor(Box::new(aggregation), gen_agg_name.clone());
 
-    // Where clause
-    if let Some(selection) = select.selection {
-        let selection = SelectionProcessorFactory::new(
-            gen_selection_name.clone(),
-            selection,
-            query_ctx.udfs.clone(),
-            query_ctx.runtime.clone(),
-        );
-
-        pipeline.add_processor(Box::new(selection), gen_selection_name.clone());
-
-        pipeline.connect_nodes(
-            gen_product_name,
-            product_output_port,
-            gen_selection_name.clone(),
-            DEFAULT_PORT_HANDLE,
-        );
-
-        pipeline.connect_nodes(
-            gen_selection_name,
-            DEFAULT_PORT_HANDLE,
-            gen_agg_name.clone(),
-            DEFAULT_PORT_HANDLE,
-        );
-    } else {
-        pipeline.connect_nodes(
-            gen_product_name,
-            product_output_port,
-            gen_agg_name.clone(),
-            DEFAULT_PORT_HANDLE,
-        );
-    }
+    let (node, port) = match select.selection {
+        Some(predicate) => filter_input(predicate, output_node, pipeline, query_ctx, pipeline_idx)?,
+        None => output_node,
+    };
+    pipeline.connect_nodes(node, port, gen_agg_name.clone(), DEFAULT_PORT_HANDLE);
 
     query_ctx.pipeline_map.insert(
         (pipeline_idx, table_info.name.0.to_string()),
