@@ -21,6 +21,7 @@ use tokio::sync::mpsc::Sender;
 
 use std::collections::HashMap;
 use std::future::pending;
+use std::sync::mpsc;
 
 use crate::builder::statement_to_pipeline;
 use crate::tests::utils::create_test_runtime;
@@ -142,19 +143,13 @@ impl Source for TestSource {
 
 #[derive(Debug)]
 pub struct TestSinkFactory {
-    input_ports: Vec<PortHandle>,
-}
-
-impl TestSinkFactory {
-    pub fn new(input_ports: Vec<PortHandle>) -> Self {
-        Self { input_ports }
-    }
+    output: mpsc::Sender<Operation>,
 }
 
 #[async_trait]
 impl SinkFactory for TestSinkFactory {
     fn get_input_ports(&self) -> Vec<PortHandle> {
-        self.input_ports.clone()
+        vec![DEFAULT_PORT_HANDLE]
     }
 
     fn get_input_port_name(&self, _port: &PortHandle) -> String {
@@ -166,7 +161,7 @@ impl SinkFactory for TestSinkFactory {
         _input_schemas: HashMap<PortHandle, Schema>,
         _event_hub: EventHub,
     ) -> Result<Box<dyn Sink>, BoxedError> {
-        Ok(Box::new(TestSink {}))
+        Ok(Box::new(TestSink(self.output.clone())))
     }
 
     fn prepare(&self, _input_schemas: HashMap<PortHandle, Schema>) -> Result<(), BoxedError> {
@@ -179,11 +174,11 @@ impl SinkFactory for TestSinkFactory {
 }
 
 #[derive(Debug)]
-pub struct TestSink {}
+pub struct TestSink(mpsc::Sender<Operation>);
 
 impl Sink for TestSink {
     fn process(&mut self, op: TableOperation) -> Result<(), BoxedError> {
-        println!("Sink: {:?}", op);
+        self.0.send(op.op)?;
         Ok(())
     }
 
@@ -221,16 +216,44 @@ impl Sink for TestSink {
 
 #[test]
 fn test_pipeline_builder() {
+    run_pipeline("SELECT t.Spending  \
+        FROM TTL(TUMBLE(users, timestamp, '5 MINUTES'), timestamp, '1 MINUTE') t JOIN users u on t.CustomerID=u.CustomerID \
+         WHERE t.Spending >= 1");
+}
+
+#[test]
+fn in_subquery_pipeline() {
+    let rows = run_pipeline(
+        "SELECT u.* FROM users u WHERE u.CustomerID IN (0, 1)
+        AND (u.CustomerID IN (SELECT CustomerID FROM users WHERE Spending >= 0))",
+    );
+    // Ten identical keys on both sides must produce ten rows, not a 100-row join.
+    println!("Matching subquery: {} output operations", rows.len());
+    println!("First operation: {:?}", rows.first());
+    assert_eq!(rows.len(), 10);
+    for op in rows {
+        let Operation::Insert { new } = op else {
+            panic!("expected insert")
+        };
+        assert_eq!(new.values.len(), 4);
+        assert_eq!(new.values[0], Field::Int(0));
+    }
+    let empty = run_pipeline(
+        "SELECT * FROM users WHERE CustomerID IN (SELECT CustomerID FROM users WHERE Spending < 0)",
+    );
+    println!("Empty subquery: {} output operations", empty.len());
+    assert!(empty.is_empty());
+}
+
+fn run_pipeline(sql: &str) -> Vec<Operation> {
     let mut pipeline = AppPipeline::new_with_default_flags();
     let runtime = create_test_runtime();
     let context = statement_to_pipeline(
-        "SELECT t.Spending  \
-        FROM TTL(TUMBLE(users, timestamp, '5 MINUTES'), timestamp, '1 MINUTE') t JOIN users u on t.CustomerID=u.CustomerID \
-         WHERE t.Spending >= 1",
+        sql,
         &mut pipeline,
         Some("results".to_string()),
         vec![],
-        runtime.clone()
+        runtime.clone(),
     )
     .unwrap();
 
@@ -248,10 +271,8 @@ fn test_pipeline_builder() {
     )
     .unwrap();
 
-    pipeline.add_sink(
-        Box::new(TestSinkFactory::new(vec![DEFAULT_PORT_HANDLE])),
-        "sink".to_string(),
-    );
+    let (output, received) = mpsc::channel();
+    pipeline.add_sink(Box::new(TestSinkFactory { output }), "sink".to_string());
     pipeline.connect_nodes(
         table_info.node.clone(),
         table_info.port,
@@ -279,4 +300,5 @@ fn test_pipeline_builder() {
 
     let elapsed = now.elapsed();
     debug!("Elapsed: {:.2?}", elapsed);
+    received.try_iter().collect()
 }
